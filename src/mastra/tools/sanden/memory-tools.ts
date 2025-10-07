@@ -2,6 +2,24 @@ import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { sharedMemory } from "../../agents/sanden/customer-identification.js";
 
+// Session management functions (imported from mastra-server.ts)
+let sessionStore: Map<string, any> | null = null;
+let getSession: ((sessionId: string) => any) | null = null;
+
+// Lazy load session functions to avoid circular imports
+async function getSessionStore() {
+  if (!sessionStore || !getSession) {
+    try {
+      const serverModule = await import("../../mastra-server.js");
+      sessionStore = serverModule.sessionStore;
+      getSession = serverModule.getSession;
+    } catch (error) {
+      console.warn("Could not import session store, falling back to global memory:", error);
+    }
+  }
+  return { sessionStore, getSession };
+}
+
 // Working memory template for customer profiles
 const WORKING_MEMORY_TEMPLATE = `# Customer Profile
 - **Customer ID**: {{customerId}}
@@ -13,18 +31,130 @@ const WORKING_MEMORY_TEMPLATE = `# Customer Profile
 - **Current Agent**: {{currentAgent}}
 - **Session Start**: {{sessionStart}}`;
 
+// Safe memory getter with Aurora DSQL encryption fallback
+const safeMemoryGet = (key: string, defaultValue: any = null) => {
+  try {
+    const value = sharedMemory.get(key);
+    // Check if value looks corrupted (Aurora DSQL encryption issue)
+    if (value && typeof value === 'string' && value.length > 1000) {
+      console.warn(`⚠️ [MEMORY] Potential encryption corruption detected for key '${key}'`);
+      return defaultValue;
+    }
+    return value || defaultValue;
+  } catch (error) {
+    console.error(`❌ [MEMORY] Error retrieving key '${key}':`, error);
+    return defaultValue;
+  }
+};
+
+// Safe memory setter with error handling
+const safeMemorySet = (key: string, value: any) => {
+  try {
+    sharedMemory.set(key, value);
+    return true;
+  } catch (error) {
+    console.error(`❌ [MEMORY] Error setting key '${key}':`, error);
+    return false;
+  }
+};
+
+// Session-scoped memory operations
+export const sessionMemoryGet = async (sessionId: string, key: string, defaultValue: any = null) => {
+  try {
+    const { getSession } = await getSessionStore();
+    if (!getSession) {
+      console.warn(`⚠️ [SESSION-MEMORY] Session store not available, using global memory for ${key}`);
+      return safeMemoryGet(key, defaultValue);
+    }
+
+    const session = getSession(sessionId);
+    if (!session || !session.memory) {
+      return defaultValue;
+    }
+
+    // Check for corruption in session memory
+    const value = session.memory[key];
+    if (value && typeof value === 'string' && value.length > 1000) {
+      console.warn(`⚠️ [SESSION-MEMORY] Potential corruption detected for session ${sessionId}, key '${key}'`);
+      return defaultValue;
+    }
+
+    return value || defaultValue;
+  } catch (error) {
+    console.error(`❌ [SESSION-MEMORY] Error getting session ${sessionId} key '${key}':`, error);
+    return defaultValue;
+  }
+};
+
+export const sessionMemorySet = async (sessionId: string, key: string, value: any) => {
+  try {
+    const { getSession } = await getSessionStore();
+    if (!getSession) {
+      console.warn(`⚠️ [SESSION-MEMORY] Session store not available, using global memory for ${key}`);
+      return safeMemorySet(key, value);
+    }
+
+    const session = getSession(sessionId);
+    if (!session) {
+      console.error(`❌ [SESSION-MEMORY] Session ${sessionId} not found`);
+      return false;
+    }
+
+    // Initialize memory object if it doesn't exist
+    if (!session.memory) {
+      session.memory = {};
+    }
+
+    session.memory[key] = value;
+    session.lastInteraction = Date.now();
+    return true;
+  } catch (error) {
+    console.error(`❌ [SESSION-MEMORY] Error setting session ${sessionId} key '${key}':`, error);
+    return false;
+  }
+};
+
+export const sessionMemoryClear = async (sessionId: string) => {
+  try {
+    const { getSession } = await getSessionStore();
+    if (!getSession) {
+      console.warn(`⚠️ [SESSION-MEMORY] Session store not available, clearing global memory`);
+      // Clear common global memory keys (fallback)
+      const keysToClear = [
+        "customerId", "storeName", "email", "phone", "location",
+        "lastInteraction", "currentAgent", "sessionStart"
+      ];
+      keysToClear.forEach(key => safeMemorySet(key, null));
+      return true;
+    }
+
+    const session = getSession(sessionId);
+    if (session) {
+      session.memory = {};
+      session.customerId = undefined;
+      session.customerProfile = undefined;
+      session.currentAgent = undefined;
+      session.conversationStep = undefined;
+    }
+    return true;
+  } catch (error) {
+    console.error(`❌ [SESSION-MEMORY] Error clearing session ${sessionId}:`, error);
+    return false;
+  }
+};
+
 // Helper function to get formatted customer profile from memory
 const getCustomerProfile = () => {
   try {
-    const customerId = sharedMemory.get("customerId");
-    const storeName = sharedMemory.get("storeName");
-    const email = sharedMemory.get("email");
-    const phone = sharedMemory.get("phone");
-    const location = sharedMemory.get("location");
-    const lastInteraction = sharedMemory.get("lastInteraction");
-    const currentAgent = sharedMemory.get("currentAgent");
-    const sessionStart = sharedMemory.get("sessionStart");
-    
+    const customerId = safeMemoryGet("customerId");
+    const storeName = safeMemoryGet("storeName");
+    const email = safeMemoryGet("email");
+    const phone = safeMemoryGet("phone");
+    const location = safeMemoryGet("location");
+    const lastInteraction = safeMemoryGet("lastInteraction");
+    const currentAgent = safeMemoryGet("currentAgent");
+    const sessionStart = safeMemoryGet("sessionStart");
+
     if (customerId) {
       return WORKING_MEMORY_TEMPLATE
         .replace("{{customerId}}", customerId || "N/A")
@@ -43,24 +173,67 @@ const getCustomerProfile = () => {
   }
 };
 
+// Session-scoped customer profile helper
+const getSessionCustomerProfile = async (sessionId: string) => {
+  try {
+    const customerId = await sessionMemoryGet(sessionId, "customerId");
+    const storeName = await sessionMemoryGet(sessionId, "storeName");
+    const email = await sessionMemoryGet(sessionId, "email");
+    const phone = await sessionMemoryGet(sessionId, "phone");
+    const location = await sessionMemoryGet(sessionId, "location");
+    const lastInteraction = await sessionMemoryGet(sessionId, "lastInteraction");
+    const currentAgent = await sessionMemoryGet(sessionId, "currentAgent");
+    const sessionStart = await sessionMemoryGet(sessionId, "sessionStart");
+
+    if (customerId) {
+      return WORKING_MEMORY_TEMPLATE
+        .replace("{{customerId}}", customerId || "N/A")
+        .replace("{{storeName}}", storeName || "N/A")
+        .replace("{{email}}", email || "N/A")
+        .replace("{{phone}}", phone || "N/A")
+        .replace("{{location}}", location || "N/A")
+        .replace("{{lastInteraction}}", lastInteraction || "N/A")
+        .replace("{{currentAgent}}", currentAgent || "N/A")
+        .replace("{{sessionStart}}", sessionStart || "N/A");
+    }
+    return null;
+  } catch (error) {
+    console.log(`❌ [SESSION-PROFILE] Error getting profile for session ${sessionId}:`, error);
+    return null;
+  }
+};
+
 // Memory management tools
 export const getCustomerProfileTool = createTool({
   id: "getCustomerProfile",
-  description: "Get the current customer profile from shared memory",
-  inputSchema: z.object({}),
+  description: "Get the current customer profile from session memory",
+  inputSchema: z.object({
+    sessionId: z.string().optional().describe("Session ID to get profile from (uses global memory if not provided)"),
+  }),
   outputSchema: z.object({
     success: z.boolean(),
     profile: z.string().optional(),
     customerId: z.string().optional(),
     hasProfile: z.boolean(),
   }),
-  execute: async () => {
+  execute: async ({ input }: { input?: any }) => {
     try {
-      const profile = getCustomerProfile();
-      const customerId = sharedMemory.get("customerId");
-      
+      const sessionId = input?.sessionId;
+      let profile: string | null = null;
+      let customerId: string | null = null;
+
+      if (sessionId) {
+        // Use session-scoped memory
+        profile = await getSessionCustomerProfile(sessionId);
+        customerId = await sessionMemoryGet(sessionId, "customerId");
+      } else {
+        // Fallback to global memory for backward compatibility
+        profile = getCustomerProfile();
+        customerId = safeMemoryGet("customerId");
+      }
+
       if (profile && customerId) {
-        console.log(`🔍 [DEBUG] Retrieved customer profile for ${customerId}`);
+        console.log(`🔍 [PROFILE] Retrieved customer profile for ${customerId} (session: ${sessionId || 'global'})`);
         return {
           success: true,
           profile,
@@ -68,14 +241,14 @@ export const getCustomerProfileTool = createTool({
           hasProfile: true,
         };
       } else {
-        console.log(`🔍 [DEBUG] No customer profile found in memory`);
+        console.log(`🔍 [PROFILE] No customer profile found (session: ${sessionId || 'global'})`);
         return {
           success: true,
           hasProfile: false,
         };
       }
     } catch (error) {
-      console.error(`❌ [DEBUG] Error in getCustomerProfileTool:`, error);
+      console.error(`❌ [PROFILE] Error in getCustomerProfileTool:`, error);
       return {
         success: false,
         hasProfile: false,
@@ -86,9 +259,10 @@ export const getCustomerProfileTool = createTool({
 
 export const updateCurrentAgentTool = createTool({
   id: "updateCurrentAgent",
-  description: "Update the current agent in shared memory",
+  description: "Update the current agent in session memory",
   inputSchema: z.object({
     agentName: z.string().describe("Name of the current agent"),
+    sessionId: z.string().optional().describe("Session ID to update (uses global memory if not provided)"),
   }),
   outputSchema: z.object({
     success: z.boolean(),
@@ -96,17 +270,39 @@ export const updateCurrentAgentTool = createTool({
   }),
   execute: async ({ input }: { input: any }) => {
     try {
-      const { agentName } = input;
-      sharedMemory.set("currentAgent", agentName);
-      sharedMemory.set("lastInteraction", new Date().toISOString());
-      
-      console.log(`🔍 [DEBUG] Updated current agent to: ${agentName}`);
+      const { agentName, sessionId } = input;
+
+      if (sessionId) {
+        // Use session-scoped memory
+        const agentSet = await sessionMemorySet(sessionId, "currentAgent", agentName);
+        const timestampSet = await sessionMemorySet(sessionId, "lastInteraction", new Date().toISOString());
+
+        if (!agentSet || !timestampSet) {
+          return {
+            success: false,
+            message: "Failed to update session memory",
+          };
+        }
+      } else {
+        // Fallback to global memory for backward compatibility
+        const agentSet = safeMemorySet("currentAgent", agentName);
+        const timestampSet = safeMemorySet("lastInteraction", new Date().toISOString());
+
+        if (!agentSet || !timestampSet) {
+          return {
+            success: false,
+            message: "Failed to update memory (possible encryption issue)",
+          };
+        }
+      }
+
+      console.log(`🔄 [AGENT] Updated current agent to: ${agentName} (session: ${sessionId || 'global'})`);
       return {
         success: true,
         message: `Current agent updated to ${agentName}`,
       };
     } catch (error: any) {
-      console.error(`❌ [DEBUG] Error in updateCurrentAgentTool:`, error);
+      console.error(`❌ [AGENT] Error in updateCurrentAgentTool:`, error);
       return {
         success: false,
         message: `Failed to update current agent: ${error.message}`,
@@ -117,35 +313,59 @@ export const updateCurrentAgentTool = createTool({
 
 export const clearCustomerMemoryTool = createTool({
   id: "clearCustomerMemory",
-  description: "Clear all customer data from shared memory",
-  inputSchema: z.object({}),
+  description: "Clear all customer data from session memory",
+  inputSchema: z.object({
+    sessionId: z.string().optional().describe("Session ID to clear (clears global memory if not provided)"),
+  }),
   outputSchema: z.object({
     success: z.boolean(),
     message: z.string(),
   }),
-  execute: async () => {
+  execute: async ({ input }: { input?: any }) => {
     try {
-      // Clear all customer-related memory keys
-      const keysToClear = [
-        "customerId", "storeName", "email", "phone", "location",
-        "lastInteraction", "currentAgent", "sessionStart"
-      ];
-      
-      keysToClear.forEach(key => {
-        try {
-          sharedMemory.set(key, null);
-        } catch (error) {
-          console.log(`❌ [DEBUG] Failed to clear key ${key}:`, error);
+      const sessionId = input?.sessionId;
+
+      if (sessionId) {
+        // Clear session-scoped memory
+        const cleared = await sessionMemoryClear(sessionId);
+        if (!cleared) {
+          return {
+            success: false,
+            message: "Failed to clear session memory",
+          };
         }
-      });
-      
-      console.log(`🔍 [DEBUG] Cleared all customer data from memory`);
-      return {
-        success: true,
-        message: "Customer memory cleared successfully",
-      };
+
+        console.log(`🧹 [MEMORY] Cleared all customer data for session ${sessionId}`);
+        return {
+          success: true,
+          message: `Session memory cleared successfully`,
+        };
+      } else {
+        // Fallback to global memory clearing for backward compatibility
+        const keysToClear = [
+          "customerId", "storeName", "email", "phone", "location",
+          "lastInteraction", "currentAgent", "sessionStart"
+        ];
+
+        let clearedCount = 0;
+        keysToClear.forEach(key => {
+          try {
+            if (safeMemorySet(key, null)) {
+              clearedCount++;
+            }
+          } catch (error) {
+            console.log(`❌ [MEMORY] Failed to clear key ${key}:`, error);
+          }
+        });
+
+        console.log(`🧹 [MEMORY] Cleared ${clearedCount}/${keysToClear.length} global customer memory keys`);
+        return {
+          success: true,
+          message: `Global customer memory cleared successfully (${clearedCount} keys)`,
+        };
+      }
     } catch (error: any) {
-      console.error(`❌ [DEBUG] Error in clearCustomerMemoryTool:`, error);
+      console.error(`❌ [MEMORY] Error in clearCustomerMemoryTool:`, error);
       return {
         success: false,
         message: `Failed to clear customer memory: ${error.message}`,
@@ -160,3 +380,6 @@ export const memoryTools = {
   updateCurrentAgentTool,
   clearCustomerMemoryTool,
 };
+
+// Export safe memory functions for testing and advanced usage
+export { safeMemoryGet, safeMemorySet };

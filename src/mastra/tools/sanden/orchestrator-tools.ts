@@ -1,5 +1,6 @@
 import { createTool } from "@mastra/core/tools";
 import { langfuse } from "../../../integrations/langfuse.js";
+import { conversationTracer } from "../../../conversation-tracer.js";
 import { z } from "zod";
 import { zapierMcp } from "../../../integrations/zapier-mcp.js";
 
@@ -17,6 +18,11 @@ const sanitizeResponse = (text: string): string => {
     .replace(/CUSTOMER_/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+};
+
+// HELPER to get conversation context from sessionId
+const getConversationContext = (sessionId: string) => {
+  return conversationTracer.getConversationContext(sessionId);
 };
 
 function getArgs<T = any>(args: any): T {
@@ -50,62 +56,84 @@ type ToolExecuteArgs = { input?: any; context?: any; writer?: any; mastra?: any 
 
 export const delegateTo = createTool({
   id: "delegateTo",
-  description: "Delegates to another agent and pipes their stream back",
+  description: "Delegates to another agent and returns their response",
   // Accept both strict and loose calls; default to customer-identification
-  inputSchema: z.object({ agentId: z.string().optional(), message: z.string().optional(), context: z.record(z.any()).optional() }),
-  outputSchema: z.object({ ok: z.boolean(), agentId: z.string(), extractedData: z.any().optional() }),
+  inputSchema: z.object({
+    agentId: z.string().optional(),
+    message: z.string().optional(),
+    context: z.record(z.any()).optional(),
+    sessionId: z.string().optional()
+  }),
+  outputSchema: z.object({ ok: z.boolean(), agentId: z.string(), response: z.string(), extractedData: z.any().optional() }),
   async execute(args: ToolExecuteArgs) {
-    const { writer, mastra } = args as any;
-    const parsed = getArgs(args) as { agentId?: string; message?: string; context?: Record<string, any> };
+    const parsed = getArgs(args) as { agentId?: string; message?: string; context?: Record<string, any>; sessionId?: string };
     const agentId = parsed.agentId || "customer-identification";
     const agentContext = parsed.context;
-    const message = parsed.message || "顧客情報の確認をお願いします。";
-    const traceId = await langfuse.startTrace("tool.delegateTo", { agentId, hasContext: !!agentContext });
+    const message = parsed.message || "A customer needs repair scheduling assistance. Please start the repair scheduling process immediately.";
+    const sessionId = parsed.sessionId;
+
+    // Get conversation context for tracing
+    const conversationCtx = sessionId ? getConversationContext(sessionId) : null;
+    const startTime = Date.now();
+
     try {
-      const instance = (mastra as any) || mastraInstance;
+      const instance = mastraInstance;
       const agent = instance?.getAgentById ? instance.getAgentById(agentId) : instance?.agents?.[agentId];
       if (!agent) throw new Error(`agent_not_found:${agentId}`);
+
       const messages = [
         { role: "system", content: `Context: ${JSON.stringify(agentContext || {})}` },
         { role: "user", content: message },
       ];
-      const stream = await agent.streamVNext(messages, { format: 'aisdk' });
-      let fullResponse = "";
-      if (stream) {
-        for await (const chunk of stream.textStream) {
-          // SANITIZE CHUNKS BEFORE WRITING TO UI
-          let sanitizedChunk = chunk;
-          if (typeof chunk === "string") {
-            sanitizedChunk = sanitizeResponse(chunk);
-            fullResponse += chunk; // Keep original for data extraction
-          }
-          
-          if (writer) writer.write(sanitizedChunk);
+
+      // Use text generation instead of streaming for tool execution
+      const resolvedAgent = await agent;
+      let memoryConfig = {
+        thread: `delegate-${Date.now()}`,
+        resource: agentId,
+      };
+
+      // Try with memory, fallback without if Aurora DSQL encryption causes issues
+      let result;
+      try {
+        result = await resolvedAgent.generate(messages, { memory: memoryConfig });
+      } catch (memoryError) {
+        console.warn(`⚠️ [DELEGATE] Memory operation failed (possible Aurora DSQL encryption issue), retrying without memory:`, memoryError);
+        try {
+          result = await resolvedAgent.generate(messages);
+          console.log(`✅ [DELEGATE] Agent ${agentId} executed successfully without memory`);
+        } catch (noMemoryError) {
+          console.error(`❌ [DELEGATE] Agent ${agentId} failed even without memory:`, noMemoryError);
+          throw noMemoryError;
         }
       }
+
+      const fullResponse = result.text || "";
+
       let extractedData = null;
       if (agentId === "customer-identification") extractedData = extractDataFromResponse(fullResponse, "CUSTOMER");
       else if (agentId === "repair-agent") extractedData = extractDataFromResponse(fullResponse, "PRODUCT");
       else if (agentId === "repair-history-ticket") extractedData = extractDataFromResponse(fullResponse, "ISSUE");
       else if (agentId === "repair-scheduling") extractedData = extractDataFromResponse(fullResponse, "REPAIR");
-      
+
       // Automatically log customer data when extracted
       if (extractedData && agentId === "customer-identification") {
         try {
-          const instance = (mastra as any) || mastraInstance;
+          const instance = mastraInstance;
           if (instance?.tools?.logCustomerData) {
-            await instance.tools.logCustomerData.execute({ customerData: extractedData, source: "customer-identification" });
+            await instance.tools.logCustomerData.execute({ customerData: extractedData, source: "customer-identification", sessionId });
           }
-          
+
           // Also try to look up real customer data from database if store name is mentioned
           if (extractedData.storeName || extractedData.name) {
             try {
               if (instance?.tools?.lookupCustomerFromDatabase) {
-                const lookupResult = await instance.tools.lookupCustomerFromDatabase.execute({ 
+                const lookupResult = await instance.tools.lookupCustomerFromDatabase.execute({
                   storeName: extractedData.storeName || extractedData.name,
-                  searchType: "store_name"
+                  searchType: "store_name",
+                  sessionId
                 });
-                
+
                 if (lookupResult.found && lookupResult.customerData) {
                   console.log("Found real customer data from database:", lookupResult.customerData);
                   // Replace the fake data with real data
@@ -120,15 +148,39 @@ export const delegateTo = createTool({
           console.error("Failed to auto-log customer data:", error);
         }
       }
-      
-      await langfuse.logToolExecution(traceId, "delegateTo", { agentId, messageLength: message?.length || 0 }, { ok: true, agentId, extractedData }, { extractedKeys: extractedData ? Object.keys(extractedData) : [] });
-      await langfuse.endTrace(traceId, { success: true });
-      return { ok: true, agentId, extractedData };
+
+      // Log tool execution within conversation trace if available
+      if (conversationCtx) {
+        const latencyMs = Date.now() - startTime;
+        await conversationTracer.logToolExecution(
+          conversationCtx,
+          "delegateTo",
+          { agentId, messageLength: message?.length || 0, sessionId },
+          { ok: true, agentId, response: sanitizeResponse(fullResponse), extractedData },
+          true,
+          latencyMs,
+          { extractedKeys: extractedData ? Object.keys(extractedData) : [] }
+        );
+      }
+
+      return { ok: true, agentId, response: sanitizeResponse(fullResponse), extractedData };
     } catch (error) {
-      // Do not stream internal errors to user; return neutral failure
-      await langfuse.logToolExecution(null, "delegateTo", { agentId }, { ok: false }, { error: String(error) });
-      await langfuse.endTrace(null, { success: false });
-      return { ok: false, agentId, extractedData: null as any };
+      // Log failed tool execution within conversation trace if available
+      if (conversationCtx) {
+        const latencyMs = Date.now() - startTime;
+        await conversationTracer.logToolExecution(
+          conversationCtx,
+          "delegateTo",
+          { agentId, sessionId },
+          { ok: false },
+          false,
+          latencyMs,
+          { error: String(error) }
+        );
+      }
+
+      // Return the error as a response that the agent can handle
+      return { ok: false, agentId, response: "I apologize, but I was unable to connect to the specialist. Please try again.", extractedData: null as any };
     }
   },
 });
@@ -137,18 +189,23 @@ export const delegateTo = createTool({
 export const forceDelegation = createTool({
   id: "forceDelegation",
   description: "Force delegation to another agent (alias for delegateTo)",
-  inputSchema: z.object({ agentId: z.string().optional(), message: z.string().optional(), context: z.record(z.any()).optional() }),
-  outputSchema: z.object({ ok: z.boolean(), agentId: z.string(), extractedData: z.any().optional() }),
+  inputSchema: z.object({
+    agentId: z.string().optional(),
+    message: z.string().optional(),
+    context: z.record(z.any()).optional(),
+    sessionId: z.string().optional()
+  }),
+  outputSchema: z.object({ ok: z.boolean(), agentId: z.string(), response: z.string(), extractedData: z.any().optional() }),
   async execute(args: ToolExecuteArgs) {
     console.log("🔧 forceDelegation tool called with args:", JSON.stringify(args, null, 2));
-    
+
     // Parse the arguments
-    const parsed = getArgs(args) as { agentId?: string; message?: string; context?: Record<string, any> };
+    const parsed = getArgs(args) as { agentId?: string; message?: string; context?: Record<string, any>; sessionId?: string };
     const agentId = parsed.agentId || "customer-identification";
-    const message = parsed.message || "顧客情報の確認をお願いします。";
-    
+    const message = parsed.message || "Please confirm customer information.";
+
     console.log("🔧 forceDelegation delegating to agent:", agentId, "with message:", message);
-    
+
     // Call delegateTo with the parsed arguments
     const result = await delegateTo.execute(args);
     console.log("🔧 forceDelegation tool result:", JSON.stringify(result, null, 2));
@@ -159,16 +216,35 @@ export const forceDelegation = createTool({
 export const escalateToHuman = createTool({
   id: "escalateToHuman",
   description: "Escalate to human support for emergency or complex issues",
-  inputSchema: z.object({ reason: z.string(), priority: z.enum(["Low", "Medium", "High", "Emergency"]), context: z.record(z.any()).optional() }),
+  inputSchema: z.object({
+    reason: z.string(),
+    priority: z.enum(["Low", "Medium", "High", "Emergency"]),
+    context: z.record(z.any()).optional(),
+    sessionId: z.string().optional()
+  }),
   outputSchema: z.object({ success: z.boolean(), escalationId: z.string().optional(), message: z.string().optional() }),
   async execute(args: ToolExecuteArgs) {
-    const { reason, priority, context } = getArgs(args) as { reason: string; priority: "Low"|"Medium"|"High"|"Emergency"; context?: any };
-    const traceId = await langfuse.startTrace("tool.escalateToHuman", { priority });
+    const { reason, priority, context, sessionId } = getArgs(args) as { reason: string; priority: "Low"|"Medium"|"High"|"Emergency"; context?: any; sessionId?: string };
+    const conversationCtx = sessionId ? getConversationContext(sessionId) : null;
+    const startTime = Date.now();
+
     if (priority !== "Emergency") {
       // Return neutral success; agent will phrase user-facing message
       const res = { success: true, escalationId: `DELEGATE-${Date.now()}`, message: "" };
-      await langfuse.logToolExecution(traceId, "escalateToHuman", { reason, priority }, res);
-      await langfuse.endTrace(traceId, { success: true });
+
+      // Log within conversation trace if available
+      if (conversationCtx) {
+        const latencyMs = Date.now() - startTime;
+        await conversationTracer.logToolExecution(
+          conversationCtx,
+          "escalateToHuman",
+          { reason, priority, sessionId },
+          res,
+          true,
+          latencyMs
+        );
+      }
+
       return res;
     }
     const escalationId = `ESC-${Date.now()}`;
@@ -187,8 +263,20 @@ export const escalateToHuman = createTool({
       });
     } catch {}
     const out = { success: true, escalationId, message: "" };
-    await langfuse.logToolExecution(traceId, "escalateToHuman", { reason, priority }, out);
-    await langfuse.endTrace(traceId, { success: true });
+
+    // Log within conversation trace if available
+    if (conversationCtx) {
+      const latencyMs = Date.now() - startTime;
+      await conversationTracer.logToolExecution(
+        conversationCtx,
+        "escalateToHuman",
+        { reason, priority, sessionId },
+        out,
+        true,
+        latencyMs
+      );
+    }
+
     return out;
   },
 });
@@ -196,11 +284,18 @@ export const escalateToHuman = createTool({
 export const validateContext = createTool({
   id: "validateContext",
   description: "Validate workflow context structure",
-  inputSchema: z.object({ context: z.record(z.any()), requiredFields: z.array(z.string()).optional(), schema: z.string().optional() }),
+  inputSchema: z.object({
+    context: z.record(z.any()),
+    requiredFields: z.array(z.string()).optional(),
+    schema: z.string().optional(),
+    sessionId: z.string().optional()
+  }),
   outputSchema: z.object({ isValid: z.boolean(), missingFields: z.array(z.string()), message: z.string() }),
   async execute(args: ToolExecuteArgs) {
-    const { context, requiredFields, schema } = getArgs(args) as { context: any; requiredFields?: string[]; schema?: string };
-    const traceId = await langfuse.startTrace("tool.validateContext");
+    const { context, requiredFields, schema, sessionId } = getArgs(args) as { context: any; requiredFields?: string[]; schema?: string; sessionId?: string };
+    const conversationCtx = sessionId ? getConversationContext(sessionId) : null;
+    const startTime = Date.now();
+
     if (schema) return { isValid: true, missingFields: [], message: "ok" };
     const missing: string[] = [];
     for (const field of requiredFields || []) {
@@ -210,8 +305,20 @@ export const validateContext = createTool({
       if (value === undefined || value === null) missing.push(field);
     }
     const res = { isValid: missing.length === 0, missingFields: missing, message: missing.length === 0 ? "ok" : "missing" };
-    await langfuse.logToolExecution(traceId, "validateContext", { requiredFields }, res);
-    await langfuse.endTrace(traceId, { success: true });
+
+    // Log within conversation trace if available
+    if (conversationCtx) {
+      const latencyMs = Date.now() - startTime;
+      await conversationTracer.logToolExecution(
+        conversationCtx,
+        "validateContext",
+        { requiredFields, sessionId },
+        res,
+        true,
+        latencyMs
+      );
+    }
+
     return res;
   },
 });
@@ -219,15 +326,34 @@ export const validateContext = createTool({
 export const updateWorkflowState = createTool({
   id: "updateWorkflowState",
   description: "Update workflow state with new data",
-  inputSchema: z.object({ currentState: z.record(z.any()).optional(), updates: z.record(z.any()).optional(), newState: z.record(z.any()).optional() }),
+  inputSchema: z.object({
+    currentState: z.record(z.any()).optional(),
+    updates: z.record(z.any()).optional(),
+    newState: z.record(z.any()).optional(),
+    sessionId: z.string().optional()
+  }),
   outputSchema: z.object({ success: z.boolean(), newState: z.record(z.any()) }),
   async execute(args: ToolExecuteArgs) {
-    const payload = getArgs(args) as { currentState?: any; updates?: any; newState?: any };
-    const traceId = await langfuse.startTrace("tool.updateWorkflowState");
+    const payload = getArgs(args) as { currentState?: any; updates?: any; newState?: any; sessionId?: string };
+    const conversationCtx = payload.sessionId ? getConversationContext(payload.sessionId) : null;
+    const startTime = Date.now();
+
     const newState = payload.newState ?? { ...(payload.currentState || {}), ...(payload.updates || {}) };
     const res = { success: true, newState };
-    await langfuse.logToolExecution(traceId, "updateWorkflowState", { hasUpdates: !!payload.updates }, res);
-    await langfuse.endTrace(traceId, { success: true });
+
+    // Log within conversation trace if available
+    if (conversationCtx) {
+      const latencyMs = Date.now() - startTime;
+      await conversationTracer.logToolExecution(
+        conversationCtx,
+        "updateWorkflowState",
+        { hasUpdates: !!payload.updates, sessionId: payload.sessionId },
+        res,
+        true,
+        latencyMs
+      );
+    }
+
     return res;
   },
 });
@@ -235,11 +361,16 @@ export const updateWorkflowState = createTool({
 export const lookupCustomerFromDatabase = createTool({
   id: "lookupCustomerFromDatabase",
   description: "Look up real customer data from the database using store name or other identifiers",
-  inputSchema: z.object({ storeName: z.string(), searchType: z.enum(["store_name", "customer_id", "phone", "email"]).optional() }),
+  inputSchema: z.object({
+    storeName: z.string(),
+    searchType: z.enum(["store_name", "customer_id", "phone", "email"]).optional(),
+    sessionId: z.string().optional()
+  }),
   outputSchema: z.object({ success: z.boolean(), customerData: z.record(z.any()).optional(), found: z.boolean() }),
   async execute(args: ToolExecuteArgs) {
-    const { storeName, searchType = "store_name" } = getArgs(args) as { storeName: string; searchType?: string };
-    const traceId = await langfuse.startTrace("tool.lookupCustomerFromDatabase");
+    const { storeName, searchType = "store_name", sessionId } = getArgs(args) as { storeName: string; searchType?: string; sessionId?: string };
+    const conversationCtx = sessionId ? getConversationContext(sessionId) : null;
+    const startTime = Date.now();
     
     try {
       // Map search type to database column
@@ -330,8 +461,20 @@ export const lookupCustomerFromDatabase = createTool({
             console.log(`✅ [DEBUG] Customer data:`, JSON.stringify(customerData, null, 2));
             
             const res = { success: true, customerData, found: true };
-            await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType, matchedQuery: query }, res);
-            await langfuse.endTrace(traceId, { success: true });
+
+            // Log within conversation trace if available
+            if (conversationCtx) {
+              const latencyMs = Date.now() - startTime;
+              await conversationTracer.logToolExecution(
+                conversationCtx,
+                "lookupCustomerFromDatabase",
+                { storeName, searchType, matchedQuery: query, sessionId },
+                res,
+                true,
+                latencyMs
+              );
+            }
+
             return res;
           } else {
             console.log(`❌ [DEBUG] No rows found in result:`, JSON.stringify(result, null, 2));
@@ -342,14 +485,39 @@ export const lookupCustomerFromDatabase = createTool({
       }
       
       const res = { success: true, customerData: null, found: false };
-      await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType, triedQueries: searchQueries }, res);
-      await langfuse.endTrace(traceId, { success: true });
+
+      // Log within conversation trace if available
+      if (conversationCtx) {
+        const latencyMs = Date.now() - startTime;
+        await conversationTracer.logToolExecution(
+          conversationCtx,
+          "lookupCustomerFromDatabase",
+          { storeName, searchType, triedQueries: searchQueries, sessionId },
+          res,
+          true,
+          latencyMs
+        );
+      }
+
       return res;
     } catch (error) {
       console.error("Failed to lookup customer data:", error);
       const res = { success: false, customerData: null, found: false };
-      await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType }, res);
-      await langfuse.endTrace(traceId, { success: false });
+
+      // Log within conversation trace if available
+      if (conversationCtx) {
+        const latencyMs = Date.now() - startTime;
+        await conversationTracer.logToolExecution(
+          conversationCtx,
+          "lookupCustomerFromDatabase",
+          { storeName, searchType, sessionId },
+          res,
+          false,
+          latencyMs,
+          { error: String(error) }
+        );
+      }
+
       return res;
     }
   },
@@ -358,11 +526,16 @@ export const lookupCustomerFromDatabase = createTool({
 export const logCustomerData = createTool({
   id: "logCustomerData",
   description: "Automatically log extracted customer data to Google Sheets via Zapier MCP",
-  inputSchema: z.object({ customerData: z.record(z.any()), source: z.string().optional() }),
+  inputSchema: z.object({
+    customerData: z.record(z.any()),
+    source: z.string().optional(),
+    sessionId: z.string().optional()
+  }),
   outputSchema: z.object({ success: z.boolean(), logId: z.string().optional() }),
   async execute(args: ToolExecuteArgs) {
-    const { customerData, source } = getArgs(args) as { customerData: any; source?: string };
-    const traceId = await langfuse.startTrace("tool.logCustomerData");
+    const { customerData, source, sessionId } = getArgs(args) as { customerData: any; source?: string; sessionId?: string };
+    const conversationCtx = sessionId ? getConversationContext(sessionId) : null;
+    const startTime = Date.now();
     
     try {
       // Log to Google Sheets via Zapier MCP using correct database schema
@@ -382,14 +555,39 @@ export const logCustomerData = createTool({
       
       const logId = `LOG-${Date.now()}`;
       const res = { success: true, logId };
-      await langfuse.logToolExecution(traceId, "logCustomerData", { customerData, source }, res);
-      await langfuse.endTrace(traceId, { success: true });
+
+      // Log within conversation trace if available
+      if (conversationCtx) {
+        const latencyMs = Date.now() - startTime;
+        await conversationTracer.logToolExecution(
+          conversationCtx,
+          "logCustomerData",
+          { customerData, source, sessionId },
+          res,
+          true,
+          latencyMs
+        );
+      }
+
       return res;
     } catch (error) {
       console.error("Failed to log customer data:", error);
       const res = { success: false, logId: null };
-      await langfuse.logToolExecution(traceId, "logCustomerData", { customerData, source }, res);
-      await langfuse.endTrace(traceId, { success: false });
+
+      // Log within conversation trace if available
+      if (conversationCtx) {
+        const latencyMs = Date.now() - startTime;
+        await conversationTracer.logToolExecution(
+          conversationCtx,
+          "logCustomerData",
+          { customerData, source, sessionId },
+          res,
+          false,
+          latencyMs,
+          { error: String(error) }
+        );
+      }
+
       return res;
     }
   },

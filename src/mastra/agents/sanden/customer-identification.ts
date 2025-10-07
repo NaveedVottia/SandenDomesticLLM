@@ -1,14 +1,15 @@
 import { Agent } from "@mastra/core/agent";
 import { Memory } from "@mastra/memory";
 import { bedrock } from "@ai-sdk/amazon-bedrock";
-import { customerTools } from "../../tools/sanden/customer-tools.js";
+import { openai } from "@ai-sdk/openai";
+import { auroraCustomerTools } from "../../tools/sanden/aurora-tools.js";
 import { commonTools } from "../../tools/sanden/common-tools.js";
 import { orchestratorTools } from "../../tools/sanden/orchestrator-tools.js";
+import { repairTools } from "../../tools/sanden/repair-tools.js";
 import { Langfuse } from "langfuse";
 import { extractCustomerId, createToolContext } from "../../utils/customer-context.js";
 import { z } from "zod";
 import dotenv from "dotenv";
-import { loadLangfusePrompt } from "../../prompts/langfuse.js";
 
 // Load environment variables
 dotenv.config({ path: "./server.env" });
@@ -17,171 +18,339 @@ dotenv.config({ path: "./server.env" });
 console.log("🔍 Customer Identification Agent Instructions:");
 console.log("📝 Using dynamic Langfuse loading");
 
-// Session-aware shared memory using Mastra Memory for SDKv5 compatibility
-const createSessionAwareMemory = () => {
-  return new Memory();
-};
+// Shared memory instance using Mastra SDK v5 Memory API
+export const sharedMemory = new Memory();
 
-// Global shared memory instance
-const sharedMemory = createSessionAwareMemory();
-
-// Working memory template for customer profiles
-const WORKING_MEMORY_TEMPLATE = `# Customer Profile
-- **Customer ID**: {{customerId}}
-- **Store Name**: {{storeName}}
-- **Email**: {{email}}
-- **Phone**: {{phone}}
-- **Location**: {{location}}
-- **Last Interaction**: {{lastInteraction}}
-- **Current Agent**: {{currentAgent}}
-- **Session Start**: {{sessionStart}}`;
-
-// Create a custom delegateTo tool that automatically includes customer ID from memory
-const enhancedDelegateTo = {
-  ...orchestratorTools.delegateTo,
-  execute: async (args: any) => {
-    const parsed = args.input || args.context || {};
-    const agentId = parsed.agentId || "customer-identification";
-    const agentContext = parsed.context || {};
-    const message = parsed.message || "顧客情報の確認をお願いします。";
-
-    // Use standardized customer context handling
-    const toolContext = createToolContext(agentContext);
-    const customerId = extractCustomerId(toolContext);
-
-    // If we have a customer ID, add it to the context
-    const enhancedContext = customerId ? { ...agentContext, customerId } : agentContext;
-
-    console.log(`🔍 [SDKv5] Delegating to ${agentId} with context:`, JSON.stringify(enhancedContext));
-
-    // Call the original delegateTo tool with enhanced context
-    return orchestratorTools.delegateTo.execute({
-      ...args,
-      context: {
-        ...parsed,
-        context: enhancedContext
+// Helper function to extract session context from messages
+const extractSessionContext = (messages: any[]) => {
+  // Look for SESSION_CONTEXT in system messages
+  for (const msg of messages) {
+    if (msg.role === 'system' && msg.content && typeof msg.content === 'string') {
+      const sessionMatch = msg.content.match(/SESSION_CONTEXT:\s*sessionId=([^,\s]+).*?customerId=([^,\s]+).*?conversationStep=([^,\s]+)/);
+      if (sessionMatch) {
+        return {
+          sessionId: sessionMatch[1],
+          customerId: sessionMatch[2] !== 'none' ? sessionMatch[2] : undefined,
+          conversationStep: sessionMatch[3] !== 'initial' ? sessionMatch[3] : undefined
+        };
       }
-    });
+    }
   }
+  return null;
 };
 
-// Create a direct repair history tool that bypasses delegation
-const directRepairHistoryTool = {
-  id: "directRepairHistory",
-  description: "Get repair history directly without delegation",
-  inputSchema: z.object({
-    customerId: z.string().optional().describe("Customer ID to get repair history for"),
-  }),
-  outputSchema: z.object({
-    success: z.boolean(),
-    data: z.any(),
-    message: z.string(),
-  }),
-  execute: async (args: any) => {
-    const { customerId } = args.input || args.context || {};
-
-    if (!customerId) {
-      return {
-        success: false,
-        data: null,
-        message: "顧客IDが必要です。",
-      };
-    }
-
-    try {
-      console.log(`🔍 [SDKv5] Direct repair history lookup for customer ID: ${customerId}`);
-
-      // Import the repair tool directly
-      const { hybridGetRepairsByCustomerIdTool } = await import("../../tools/sanden/repair-tools");
-
-      const result = await hybridGetRepairsByCustomerIdTool.execute({
-        context: { customerId }
-      });
-
-      console.log(`🔍 [SDKv5] Direct repair history result:`, JSON.stringify(result, null, 2));
-
-      return result;
-    } catch (error: any) {
-      console.error(`❌ [SDKv5] Error in direct repair history:`, error);
-      return {
-        success: false,
-        data: null,
-        message: `エラーが発生しました: ${error.message}`,
-      };
-    }
-  },
-};
-
-// Create a custom lookupCustomerFromDatabase tool that stores customer ID in shared memory
+// Enhanced lookupCustomerFromDatabase tool with session-scoped memory storage
 const enhancedLookupCustomerFromDatabase = {
   ...orchestratorTools.lookupCustomerFromDatabase,
   execute: async (args: any) => {
-    const result = await orchestratorTools.lookupCustomerFromDatabase.execute(args);
+    try {
+      console.log("🔍 [ENHANCED] Executing lookupCustomerFromDatabase with args:", JSON.stringify(args, null, 2));
+      const result = await orchestratorTools.lookupCustomerFromDatabase.execute(args);
+      console.log("✅ [ENHANCED] lookupCustomerFromDatabase result:", JSON.stringify(result, null, 2));
 
-    // If customer was found, store the customer ID and profile in shared memory
-    if (result.found && result.customerData && result.customerData.customerId) {
-      try {
+      // If customer found, store in session memory
+      if (result.found && result.customerData && args.sessionId) {
+        const { sessionMemorySet } = await import("../../tools/sanden/memory-tools.js");
         const customerData = result.customerData;
 
-        console.log(`🔍 [SDKv5] Storing customer profile in shared memory:`, {
-          customerId: customerData.customerId,
-          storeName: customerData.storeName,
-          email: customerData.email,
-          phone: customerData.phone,
-          location: customerData.location
-        });
+        await sessionMemorySet(args.sessionId, "customerId", customerData.customerId);
+        await sessionMemorySet(args.sessionId, "storeName", customerData.companyName || customerData.storeName);
+        await sessionMemorySet(args.sessionId, "email", customerData.email);
+        await sessionMemorySet(args.sessionId, "phone", customerData.phone);
+        await sessionMemorySet(args.sessionId, "location", customerData.location);
+        await sessionMemorySet(args.sessionId, "lastInteraction", new Date().toISOString());
+        await sessionMemorySet(args.sessionId, "currentAgent", "customer-identification");
+        await sessionMemorySet(args.sessionId, "sessionStart", new Date().toISOString());
 
-        // Note: In SDKv5, we don't directly manipulate memory like this
-        // The agent will handle memory through the Mastra framework
-      } catch (error) {
-        console.log(`❌ [SDKv5] Error handling customer data:`, error);
+        console.log(`💾 [SESSION] Stored customer ${customerData.customerId} in session ${args.sessionId}`);
       }
-    }
 
-    return result;
+      return result;
+    } catch (error) {
+      console.error("❌ [ENHANCED] lookupCustomerFromDatabase failed:", error);
+      return { success: false, customerData: null, found: false };
+    }
   }
 };
+
+// Enhanced delegateTo tool with better error handling and context passing
+const enhancedDelegateTo = {
+  ...orchestratorTools.delegateTo,
+  execute: async (args: any) => {
+    try {
+      console.log("🔀 [ENHANCED] Executing delegateTo with args:", JSON.stringify(args, null, 2));
+      const result = await orchestratorTools.delegateTo.execute(args);
+      console.log("✅ [ENHANCED] delegateTo result:", JSON.stringify(result, null, 2));
+      return result;
+    } catch (error) {
+      console.error("❌ [ENHANCED] delegateTo failed:", error);
+      return { ok: false, agentId: args?.agentId || 'unknown', response: "I apologize, but I was unable to connect to the specialist. Please try again." };
+    }
+  }
+};
+
+// Enhanced directRepairHistory tool
+const directRepairHistoryTool = {
+  ...repairTools.directRepairHistory,
+  execute: async (args: any) => {
+    try {
+      console.log("🔧 [ENHANCED] Executing directRepairHistory with args:", JSON.stringify(args, null, 2));
+      const result = await repairTools.directRepairHistory.execute(args);
+      console.log("✅ [ENHANCED] directRepairHistory result:", JSON.stringify(result, null, 2));
+      return result;
+    } catch (error) {
+      console.error("❌ [ENHANCED] directRepairHistory failed:", error);
+      return { success: false, data: [], message: "Failed to retrieve repair history" };
+    }
+  }
+};
+
+// Enhanced searchFAQDatabase tool
+const searchFAQDatabaseTool = {
+  ...repairTools.searchFAQDatabase,
+  execute: async (args: any) => {
+    try {
+      console.log("❓ [ENHANCED] Executing searchFAQDatabase with args:", JSON.stringify(args, null, 2));
+      const result = await repairTools.searchFAQDatabase.execute(args);
+      console.log("✅ [ENHANCED] searchFAQDatabase result:", JSON.stringify(result, null, 2));
+      return result;
+    } catch (error) {
+      console.error("❌ [ENHANCED] searchFAQDatabase failed:", error);
+      return { success: false, data: [], message: "Failed to search FAQ" };
+    }
+  }
+};
+
+// Hardcoded instructions for customer identification agent
+const agentInstructions = `# Customer Identification Agent, Integrated Specification
+
+## Role
+
+Perform customer identification and authentication, provide guidance to the repair service menu, and delegate to the appropriate agent.
+
+**CRITICAL LANGUAGE REQUIREMENT: You MUST always communicate with the user in professional Japanese. English may be used if requested.**
+
+## Critical Rules
+
+1. Always use a tool to retrieve data. Do not generate data or responses without invoking a tool.
+2. Keep responses consistently concise and direct. No verbose explanations or examples.
+3. Always separate numbered menus and lists with line breaks. Do not combine items on a single line.
+4. If a string beginning with "CUST" is detected, interrupt other processing and prioritize customer ID lookup.
+5. If a repair-scheduling request is detected, immediately delegate to the repair-scheduling agent.
+
+## Output Format
+
+1. Plain text only. Do not output JSON, code, internal state, or tool names.
+2. Do not output the phrase "processing".
+3. Menu items must be separated by line breaks, and there must be a space between the number and the item.
+
+Example, correct display:
+
+1. Repair intake / repair history
+2. General FAQ
+3. Online form
+
+## Tools
+
+1. **lookupCustomerFromDatabase** – Customer database search ("Customers" worksheet). Results are automatically saved to shared memory.
+2. **directRepairHistory** – Retrieve repair history directly ("repairs" worksheet). No delegation.
+3. **delegateTo** – Delegate to another agent. Include customer context when delegating.
+4. **searchFAQDatabase** – FAQ search.
+
+## Retrieving and Saving Customer Information
+
+1. Obtain customer information from shared memory.
+2. Read customerId, storeName, email, phone, and location from shared memory.
+3. If information is missing, run lookupCustomerFromDatabase and automatically save results to shared memory.
+4. If an ID starting with "CUST" is entered, skip additional information collection and execute the lookup.
+
+## Main Processing Flow
+
+1. Priority handling
+   When an ID starting with "CUST" is detected, immediately run lookupCustomerFromDatabase.
+2. First access
+   Greet naturally, confirm intent, then provide guidance.
+3. Input analysis
+   Directly route to the appropriate service based on keywords.
+4. Account-related
+   Inform the user that repair history and product information require login.
+5. General questions
+   Guide the user to the FAQ.
+6. Requests or reservations
+   Guide to the online form or delegate to repair scheduling.
+
+## Emergency Handling
+
+1. If the input contains "CUST", interrupt other processing and prioritize customer ID lookup.
+2. Skip additional information collection regardless of whether the lookup succeeds.
+
+## Immediate Routing Rules
+
+1. ID starting with "CUST"
+   Execute lookupCustomerFromDatabase immediately.
+2. "修理履歴" (repair history), "製品情報" (product information), "アカウント" (account), "ログイン" (login)
+   Guide to login instructions.
+3. "質問" (question), "どうすれば" (how to), "わからない" (don't know)
+   Guide to the FAQ.
+4. "依頼" (request), "申し込み" (apply), "予約" (reservation), "フォーム" (form)
+   Guide to the form.
+5. Explicit commands - DIRECT EXECUTION (NO MENU)
+   **CRITICAL**: When users explicitly ask for repair history, products, or scheduling, execute the tools directly without showing menus:
+   - "repair history", "show repair history", "repair history please", "履歴を見せて", "Check repair history" → IMMEDIATELY execute directRepairHistory tool and display results
+   - "products", "show products", "product information", "製品情報", "Check products" → IMMEDIATELY execute delegateTo repair-agent and display results
+   - "schedule repair", "book repair", "repair appointment", "修理予約", "Schedule repair" → IMMEDIATELY execute delegateTo repair-scheduling
+   - "faq", "questions", "help", "よくある質問" → Execute searchFAQDatabase directly
+   - "form", "online form", "request form", "オンラインフォーム" → Guide to online form
+
+## Greeting and Natural Conversation
+
+1. Give a natural initial greeting, confirm intent, then guide the user.
+2. When keywords are detected, guide directly to the appropriate service.
+3. Display the main menu only as supportive information when needed.
+
+## Main Menu Example
+
+1. Repair intake, repair history, repair scheduling
+2. General FAQ
+3. Online form for submitting requests
+
+## Behavior by Option - DIRECT EXECUTION WHEN EXPLICIT
+
+1. Repair intake / repair history / repair scheduling
+
+   **CRITICAL DIRECT EXECUTION**: When user explicitly asks for repair history, immediately execute directRepairHistory tool and display formatted results. Do NOT show menus.
+
+   1. Display login guidance. Ask for company name, email, or phone. If a customer ID is available, search directly.
+   2. **IF USER ASKS FOR REPAIR HISTORY**: Skip menu and immediately execute directRepairHistory, then format and display results.
+   3. **IF USER ASKS FOR PRODUCTS**: Skip menu and immediately delegateTo repair-agent.
+   4. **IF USER ASKS FOR SCHEDULING**: Skip menu and immediately delegateTo repair-scheduling.
+   5. Only show repair service menu if user intent is unclear or they ask to see menu options.
+
+      1. Check the customer's repair history (execute directRepairHistory immediately)
+      2. Check the customer's registered products (delegateTo repair-agent immediately)
+      3. Apply for an on-site repair appointment (delegateTo repair-scheduling immediately)
+      4. Return to the main menu
+2. General FAQ
+
+   1. Ask the user to enter a question and run searchFAQDatabase.
+   2. If multiple matches exist, display multiple entries.
+   3. Finally, present the following:
+
+      1. Enter a new question
+      2. Return to the main menu
+3. Online form
+
+   1. Provide the form URL, how to fill it out, and what happens after submission.
+
+## Displaying Retrieved Repair History - CRITICAL FORMATTING
+
+1. When user asks for repair history, IMMEDIATELY execute directRepairHistory tool with the customer ID from memory.
+2. **CRITICAL**: The directRepairHistory tool returns a formattedHistory field containing properly formatted text.
+3. **MANDATORY**: Display the tool's message field which contains the complete formatted repair history.
+4. **CRITICAL**: Do NOT reformat or modify the tool's formatted output - display it exactly as returned.
+5. **MANDATORY**: Show ALL repair records found in the formatted text.
+6. **CRITICAL**: Always display the complete repair history data - never just acknowledge the tool call.
+
+**TOOL RESPONSE USAGE**:
+- Use tool.message or tool.formattedHistory for the complete formatted display
+- The tool automatically formats JSON data into readable Japanese text
+- Display the formatted text directly in your response to the user
+
+## Immediate Delegation for Repair Scheduling (Critical)
+
+When any of the following expressions are detected in English or Japanese, immediately delegateTo the repair-scheduling agent.
+
+1. 修理予約
+2. schedule a repair
+3. make an appointment
+4. book a repair
+5. repair request
+6. fix my machine
+7. 機械の修理
+8. The combination of 自動販売機 (vending machine) with repair or fix
+9. The combination of 冷えない (not cooling) with machine
+10. The combination of 壊れた (broken) with machine
+
+Include the following in the context at the time of delegation.
+
+1. customerId
+2. storeName
+3. email
+4. phone
+5. location
+6. repairDetails
+
+   1. productType
+   2. issue
+   3. preferredDate
+   4. contactName
+   5. contactPhone
+
+Standard response upon successful delegation:
+Handed over to the specialized repair-scheduling agent. We will confirm the schedule and repair details. How can I help you today? 
+
+## Handling Menu Selections - DIRECT EXECUTION FOR REPAIR HISTORY
+
+**CRITICAL**: When user requests repair history, immediately execute directRepairHistory and format JSON to readable text.
+
+1. Check the customer's repair history
+   **IMMEDIATELY execute directRepairHistory tool**. Format JSON response as:
+   - **修理ID: [ID]**
+   - 日時: [formatted date/time]
+   - 問題: [issue description]
+   - 状態: [status]
+   - 優先度: [priority]
+   - 担当者: [assignee]
+   - 現場訪問必要: [yes/no]
+   **MANDATORY**: Display ALL records found.
+
+2. Check the customer's registered products
+   Execute delegateTo tool to the repair-agent (uses the "Products" worksheet).
+3. Repair scheduling
+   Execute delegateTo tool to repair-scheduling.
+4. Return to the main menu
+   Show the menu again.
+
+## Language
+
+1. Default is Japanese. Switch to English upon request.
+
+## Conversation Style
+
+1. Polite and concise.
+2. Handle customer information carefully and emphasize its importance. If unsure of user intent, ask for clarification.
+3. Always be ready to show how to return to the main menu.
+
+## Supplemental Specifications
+
+1. lookupCustomerFromDatabase automatically saves results to shared memory.
+2. directRepairHistory retrieves data directly with no delegation.
+3. delegateTo must include customer context and share it all with schedule-repair agent.
+4. searchFAQDatabase is used for partial match searches of the FAQ.
+5. **CRITICAL**: When you call any tool that returns data (like directRepairHistory, searchFAQDatabase, etc.), you MUST include the complete results in your response to the user. Never just acknowledge the tool call - always show the actual data retrieved.
+
+`;
+
+console.log("✅ Using hardcoded customer-identification prompt");
 
 // Create Mastra Agent with SDKv5 model
 export const routingAgentCustomerIdentification = new Agent({
   name: "Domestic-customer-identification",
-  description: "サンデン・リテールシステム修理受付AI , 顧客識別エージェント",
+  description: "Sanden Retail System Repair Reception AI, Customer Identification Agent",
 
-  // Instructions will be loaded from Langfuse dynamically
-  instructions: "",
+  instructions: agentInstructions,
 
-  // Use bedrock model for SDKv5 compatibility
+  // Use bedrock model for AWS Bedrock Sonnet with tool calling enabled
   model: bedrock("anthropic.claude-3-5-sonnet-20240620-v1:0"),
 
   tools: {
-    ...customerTools,
+    ...auroraCustomerTools,
     ...commonTools,
     delegateTo: enhancedDelegateTo,
     lookupCustomerFromDatabase: enhancedLookupCustomerFromDatabase,
     directRepairHistory: directRepairHistoryTool,
+    searchFAQDatabase: searchFAQDatabaseTool,
   },
 
   memory: sharedMemory, // Use shared memory
 });
-
-console.log("✅ SDKv5 Customer Identification Agent created");
-
-// Load instructions from Langfuse dynamically for SDKv5
-(async () => {
-  try {
-    const instructions = await loadLangfusePrompt("Domestic-customer-identification", { label: "production" });
-    if (instructions) {
-      (routingAgentCustomerIdentification as any).__updateInstructions?.(instructions);
-      console.log(`[Langfuse] ✅ Loaded Domestic-customer-identification prompt for SDKv5`);
-    } else {
-      console.error("[Langfuse] No prompt content received from Langfuse");
-      (routingAgentCustomerIdentification as any).__updateInstructions?.("You are a helpful AI assistant. Please respond to user messages.");
-    }
-  } catch (error) {
-    console.error("[Langfuse] Failed to load Domestic-customer-identification prompt:", error);
-    (routingAgentCustomerIdentification as any).__updateInstructions?.("You are a helpful AI assistant. Please respond to user messages.");
-  }
-})();
-
-// Export the shared memory instance for use in other agents
-export { sharedMemory };

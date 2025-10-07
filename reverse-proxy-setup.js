@@ -23,7 +23,7 @@ app.get("/health", (req, res) => {
 
 // Proxy API calls to your deployed server
 app.use('/api', createProxyMiddleware({
-  target: 'http://52.199.226.109:80', // Your deployed server IP
+  target: 'http://localhost:80', // Your deployed server IP
   changeOrigin: true,
   pathRewrite: {
     '^/api': '/api'  // Keep the /api prefix

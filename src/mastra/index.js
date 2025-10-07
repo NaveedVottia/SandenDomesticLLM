@@ -17,6 +17,7 @@ import { routingAgentCustomerIdentification } from "./agents/sanden/customer-ide
 import { repairAgentProductSelection } from "./agents/sanden/product-selection";
 import { repairQaAgentIssueAnalysis } from "./agents/sanden/issue-analysis";
 import { repairVisitConfirmationAgent } from "./agents/sanden/visit-confirmation";
+import { setMastraInstance } from "./tools/sanden/orchestrator-tools.js";
 // Create agents asynchronously
 async function createMastraInstance() {
     const mastra = new Mastra({
@@ -57,6 +58,9 @@ async function createMastraInstance() {
             console.log(`❌ Agent '${id}' NOT found via getAgentById`);
         }
     }
+    // Set the mastra instance for orchestrator tools
+    setMastraInstance(mastra);
+
     return mastra;
 }
 // Export the promise that resolves to the mastra instance

@@ -8,18 +8,35 @@ import { fileURLToPath } from "url";
 // Load environment variables from server.env BEFORE creating agents
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+// Try loading from /root/.env first (for root processes), fallback to relative path
+dotenv.config({ path: "/root/.env" });
 dotenv.config({ path: path.resolve(__dirname, "../..", "server.env") });
 
 console.log("🔍 Loading environment variables for Mastra agents...");
 console.log("LANGFUSE_HOST:", process.env.LANGFUSE_HOST ? "✅ Set" : "❌ Missing");
 console.log("LANGFUSE_PUBLIC_KEY:", process.env.LANGFUSE_PUBLIC_KEY ? "✅ Set" : "❌ Missing");
 console.log("LANGFUSE_SECRET_KEY:", process.env.LANGFUSE_SECRET_KEY ? "✅ Set" : "❌ Missing");
+console.log("AWS_ACCESS_KEY_ID:", process.env.AWS_ACCESS_KEY_ID ? "✅ Set" : "❌ Missing");
+console.log("AWS_SECRET_ACCESS_KEY:", process.env.AWS_SECRET_ACCESS_KEY ? "✅ Set" : "❌ Missing");
+
+// Storage configuration - separate Aurora DSQL from Mastra memory
+const MASTRA_STORAGE_URL = ":memory:"; // Always use memory for Mastra to avoid Aurora DSQL encryption issues
+console.log("🗄️ Mastra storage: Using in-memory storage (Aurora DSQL reserved for business data only)");
+console.log("🔐 Aurora DSQL: Available for customers/products/repairs data (encryption-safe operations)");
+
+// Ensure AWS SDK can access environment credentials (for future Bedrock use)
+if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+  console.log("🔧 AWS credentials found in environment - available for Bedrock if needed");
+  process.env.AWS_REGION = process.env.AWS_REGION || 'ap-northeast-1';
+} else {
+  console.warn("⚠️  AWS credentials not found - Bedrock will use instance IAM role if enabled");
+}
 
 // Import all agents
 import { routingAgentCustomerIdentification } from "./agents/sanden/customer-identification.js";
 import { repairAgentProductSelection } from "./agents/sanden/product-selection.js";
 import { repairQaAgentIssueAnalysis } from "./agents/sanden/issue-analysis.js";
-import { repairVisitConfirmationAgent } from "./agents/sanden/visit-confirmation.js";
+import { repairSchedulingAgent } from "./agents/sanden/scheduling.js";
 
 // Create agents asynchronously
 async function createMastraInstance() {
@@ -28,15 +45,15 @@ async function createMastraInstance() {
     agents: {
       // Main customer identification agent - entry point
       "customer-identification": routingAgentCustomerIdentification,
-      
+
       // Sub-agents (accessed via delegateTo tool)
       "repair-agent": repairAgentProductSelection,
       "repair-history-ticket": repairQaAgentIssueAnalysis,
-      "repair-scheduling": repairVisitConfirmationAgent,
+      "repair-scheduling": repairSchedulingAgent,
     },
     
     storage: new LibSQLStore({
-      url: process.env.DATABASE_URL || ":memory:",
+      url: MASTRA_STORAGE_URL,
     }),
     
     logger: new PinoLogger({
@@ -69,6 +86,9 @@ async function createMastraInstance() {
 
   return mastra;
 }
+
+// Export storage configuration for testing
+export { MASTRA_STORAGE_URL };
 
 // Export the promise that resolves to the mastra instance
 export const mastraPromise = createMastraInstance();

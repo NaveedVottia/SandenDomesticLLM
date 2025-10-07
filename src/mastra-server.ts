@@ -5,12 +5,15 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { createProxyMiddleware } from 'http-proxy-middleware';
 
+console.log("🚀🚀🚀 SERVER STARTING 🚀🚀🚀");
 // Load environment variables FIRST before any other imports
 dotenv.config({ path: "./server.env" });
 
 import { mastraPromise } from "./mastra/index.js";
 import { langfuse } from "./integrations/langfuse.js";
 import { plamoProvider } from "./integrations/plamo-mastra.js";
+import { zapierMcp } from "./integrations/zapier-mcp.js";
+import { conversationTracer, ensureConversationTrace, completeTracedTurn } from "./conversation-tracer.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,17 +41,53 @@ function getSession(sessionId: string): SessionData {
 
 // Helper function to get session ID from request
 function getSessionId(req: Request): string {
-  // Try to get session ID from headers, query params, or body
-  const sessionId = req.headers['x-session-id'] as string || 
-                   req.query.sessionId as string || 
-                   req.body.sessionId as string ||
+  // Try to get session ID from headers, query params, or body (only for non-GET requests)
+  const sessionId = req.headers['x-session-id'] as string ||
+                   req.query.sessionId as string ||
+                   (req.method !== 'GET' && req.body?.sessionId) as string ||
                    `session-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  
+
   return sessionId;
+}
+
+// Helper function to extract customer data from user input
+function extractCustomerDataFromInput(userInput: string): any {
+  // Look for customer information patterns in user input
+  const customerIdMatch = userInput.match(/CUST\d+/i) ||
+                         userInput.match(/customer.*id.*([A-Z0-9]+)/i) ||
+                         userInput.match(/顧客ID.*([A-Z0-9]+)/i);
+
+  const companyMatch = userInput.match(/company.*(?:is|name).*([A-Za-z\s]+)/i) ||
+                      userInput.match(/会社.*(?:は|名).*([^\s]+)/i) ||
+                      userInput.match(/([A-Za-z\s]+).*corp/i) ||
+                      userInput.match(/([A-Za-z\s]+).*company/i);
+
+  const emailMatch = userInput.match(/email.*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i) ||
+                    userInput.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+
+  const phoneMatch = userInput.match(/phone.*(\d{2,4}[-\s]?\d{2,4}[-\s]?\d{3,4})/i) ||
+                    userInput.match(/(\d{2,4}[-\s]?\d{2,4}[-\s]?\d{3,4})/);
+
+  if (customerIdMatch || companyMatch || emailMatch) {
+    return {
+      customerId: customerIdMatch ? customerIdMatch[1] : `CUST${Date.now().toString().slice(-4)}`,
+      companyName: companyMatch ? companyMatch[1].trim() : undefined,
+      email: emailMatch ? emailMatch[1].trim() : undefined,
+      phone: phoneMatch ? phoneMatch[1].trim() : undefined,
+    };
+  }
+
+  return null;
 }
 
 // Create Express app
 const app = express();
+
+// VERY EARLY middleware to log ALL requests
+app.use((req, res, next) => {
+  console.log(`🔥🔥🔥 INCOMING REQUEST: ${req.method} ${req.url} 🔥🔥🔥`);
+  next();
+});
 
 // Set server timeout to 40 seconds for Zapier calls
 app.use((req, res, next) => {
@@ -66,7 +105,8 @@ app.use(cors({
 
     const allowedOrigins = [
       'https://demo.dev-maestra.vottia.me',
-      'https://mastra.demo.dev-maestra.vottia.me'
+      'https://mastra.demo.dev-maestra.vottia.me',
+      'https://dz5upvjnk4ew0.cloudfront.net'
     ];
 
     if (allowedOrigins.indexOf(origin) !== -1 || process.env.CORS_ORIGIN === '*') {
@@ -96,6 +136,116 @@ app.use('/api', (req: Request, res: Response, next) => {
 });
 
 // Mastra Backend API Endpoints
+
+// Conversation Management Endpoints
+console.log(`📊 Setting up conversation management endpoints...`);
+
+// POST /api/conversations/start - Start a new conversation trace
+app.post("/api/conversations/start", async (req: Request, res: Response) => {
+  try {
+    const { userId, sessionId, metadata } = req.body;
+    const actualSessionId = sessionId || getSessionId(req);
+
+    console.log(`📊 Starting conversation trace for session: ${actualSessionId}`);
+
+    const conversationCtx = await conversationTracer.startConversationTrace(
+      actualSessionId,
+      userId,
+      undefined, // No existing trace ID for new conversations
+      {
+        source: 'api-explicit',
+        userAgent: req.headers['user-agent'] as string,
+        ...metadata
+      }
+    );
+
+    res.json({
+      success: true,
+      conversationId: conversationCtx.conversationId,
+      traceId: conversationCtx.traceId,
+      sessionId: conversationCtx.sessionId,
+      startedAt: conversationCtx.startTime.toISOString()
+    });
+  } catch (error) {
+    console.error("❌ Error starting conversation trace:", error);
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : "Failed to start conversation trace"
+    });
+  }
+});
+
+// POST /api/conversations/end - End an active conversation trace
+app.post("/api/conversations/end", async (req: Request, res: Response) => {
+  try {
+    const { sessionId, finalResult, metadata } = req.body;
+    const actualSessionId = sessionId || getSessionId(req);
+
+    console.log(`📊 Ending conversation trace for session: ${actualSessionId}`);
+
+    const ctx = conversationTracer.getConversationContext(actualSessionId);
+    if (!ctx) {
+      return res.status(404).json({
+        success: false,
+        error: "No active conversation trace found for this session"
+      });
+    }
+
+    await conversationTracer.endConversationTrace(
+      ctx,
+      finalResult || 'completed',
+      metadata
+    );
+
+    res.json({
+      success: true,
+      conversationId: ctx.conversationId,
+      traceId: ctx.traceId,
+      endedAt: new Date().toISOString(),
+      finalResult: finalResult || 'completed'
+    });
+  } catch (error) {
+    console.error("❌ Error ending conversation trace:", error);
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : "Failed to end conversation trace"
+    });
+  }
+});
+
+// GET /api/conversations/status - Get status of conversation trace
+app.get("/api/conversations/status", async (req: Request, res: Response) => {
+  console.log(`📊 Registering endpoint: /api/conversations/status`);
+  try {
+    const sessionId = getSessionId(req);
+    console.log(`📊 Checking conversation status for session: ${sessionId}`);
+
+    const ctx = conversationTracer.getConversationContext(sessionId);
+    if (!ctx) {
+      return res.json({
+        hasActiveTrace: false,
+        sessionId,
+        message: "No active conversation trace found for this session"
+      });
+    }
+
+    res.json({
+      hasActiveTrace: true,
+      conversationId: ctx.conversationId,
+      traceId: ctx.traceId,
+      sessionId: ctx.sessionId,
+      userId: ctx.userId,
+      startedAt: ctx.startTime.toISOString(),
+      lastActivity: ctx.lastActivity.toISOString(),
+      duration: Date.now() - ctx.startTime.getTime()
+    });
+  } catch (error) {
+    console.error("❌ Error getting conversation status:", error);
+    res.status(500).json({
+      error: error instanceof Error ? error.message : "Failed to get conversation status"
+    });
+  }
+});
 
 // GET /api/health - Health check endpoint for Mastra backend
 app.get("/api/health", async (req: Request, res: Response) => {
@@ -560,7 +710,23 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
     console.log(`🔍 Session ID: ${sessionId}`);
     console.log(`🔍 Current session:`, JSON.stringify(session, null, 2));
     console.log(`🔍 Request body:`, JSON.stringify(req.body, null, 2));
-    
+
+    // Check for existing trace ID in headers or body
+    const existingTraceId = req.headers['x-trace-id'] as string || req.body.traceId;
+    console.log(`🔍 Existing Trace ID: ${existingTraceId || 'none'}`);
+
+    // Ensure conversation tracing is active
+    const conversationCtx = await ensureConversationTrace(
+      sessionId,
+      session.customerId || undefined,
+      existingTraceId,
+      {
+        agentType: 'customer-identification',
+        userAgent: req.headers['user-agent'] as string,
+        source: 'api-stream'
+      }
+    );
+
     // Normalize messages to handle complex UI format
     const normalizedMessages = messages.map((msg: any) => {
       if (msg.role === 'user' && Array.isArray(msg.content)) {
@@ -580,15 +746,72 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
       }
       return msg;
     });
-    
+
+    // Inject session context into the first system message or add one
+    const sessionContext = `SESSION_CONTEXT: sessionId=${sessionId}, customerId=${session.customerId || 'none'}, conversationStep=${session.conversationStep || 'initial'}`;
+    if (normalizedMessages.length > 0 && normalizedMessages[0].role === 'system') {
+      // Append to existing system message
+      normalizedMessages[0].content += '\n\n' + sessionContext;
+    } else {
+      // Add new system message at the beginning
+      normalizedMessages.unshift({
+        role: 'system',
+        content: sessionContext
+      });
+    }
+
     console.log(`🔍 Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
     
     // Determine which agent to use based on session state and user input
     let targetAgentId = "customer-identification";
     const userInput = normalizedMessages[normalizedMessages.length - 1]?.content || "";
-    
+
+    // Extract customer data from user input for customer-identification agent
+    if (!session.customerId) {
+      const customerData = extractCustomerDataFromInput(userInput);
+      if (customerData) {
+        console.log(`🔍 [CUSTOMER] Extracted customer data from input:`, customerData);
+        session.customerId = customerData.customerId;
+        session.customerProfile = customerData;
+        console.log(`🔍 [CUSTOMER] Customer ID stored in session: ${session.customerId}`);
+        console.log(`🔍 [CUSTOMER] Full session data:`, JSON.stringify(session, null, 2));
+      }
+
+      // Also check for direct customer ID mentions (like CUST007)
+      const directCustMatch = userInput.match(/CUST\d+/i) || userInput.match(/顧客ID:?\s*([A-Z0-9]+)/i);
+      if (directCustMatch && !session.customerId) {
+        session.customerId = directCustMatch[1] || directCustMatch[0];
+        console.log(`🔍 [CUSTOMER] Direct customer ID detected: ${session.customerId}`);
+      }
+    }
+
+    // FIRST: Check for repair scheduling intent - route directly to repair-scheduling agent
+    const repairKeywords = [
+      '修理予約', 'schedule a repair', 'make an appointment', 'book a repair', 'repair request',
+      'fix my machine', '機械の修理', '自動販売機', '冷えない', '壊れた', 'repair', 'broken machine',
+      'machine not working', 'maintenance needed', 'schedule repair', 'repair scheduling'
+    ];
+
+    const hasRepairIntent = repairKeywords.some(keyword =>
+      userInput.toLowerCase().includes(keyword.toLowerCase())
+    );
+
+    if (hasRepairIntent) {
+      console.log(`🔄 Detected repair scheduling intent: "${userInput}"`);
+      console.log(`🔄 Routing directly to repair-scheduling agent`);
+      targetAgentId = "repair-scheduling";
+
+      // Add delegation context to the message
+      const delegationMessage = {
+        role: "user",
+        content: `DELEGATION: Customer needs repair scheduling assistance. User said: "${userInput}". Start the repair scheduling process immediately by asking for contact information and repair details.`
+      };
+
+      // Replace the user message with delegation message
+      normalizedMessages[normalizedMessages.length - 1] = delegationMessage;
+    }
     // If customer is already identified and user selects a menu option, route to appropriate agent
-    if (session.customerId && session.conversationStep === "menu") {
+    else if (session.customerId && session.conversationStep === "menu") {
       if (userInput === "1" || userInput.includes("修理履歴") || userInput.includes("repair history")) {
         // Keep using customer-identification agent but it will use directRepairHistory tool
         targetAgentId = "customer-identification";
@@ -611,21 +834,8 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
       session.conversationStep = "menu";
       console.log(`🔍 Customer identified: ${session.customerId}`);
       
-      // Also store customer data in shared memory for tools to access
-      try {
-        const mastra = await mastraPromise;
-        const customerAgent = mastra.getAgentById("customer-identification");
-        if (customerAgent) {
-          const resolvedAgent = await customerAgent;
-          if (resolvedAgent.memory) {
-            resolvedAgent.memory.set("customerId", session.customerId);
-            resolvedAgent.memory.set("sessionId", sessionId);
-            console.log(`🔍 Stored customer data in shared memory: ${session.customerId}`);
-          }
-        }
-      } catch (error) {
-        console.log(`❌ Error storing customer data in shared memory:`, error);
-      }
+      // Store customer data in session (simple approach for now)
+      console.log(`🔍 [SESSION] Storing customer data in session: ${session.customerId}`);
     }
     
     // Update session timestamp
@@ -645,54 +855,199 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
     console.log("🔍 Resolved agent stream method:", typeof resolvedAgent.stream);
     
     // Create a comprehensive context object with session data for tools
+    // CRITICAL: customerId must be passed to all agents for database lookups
     const toolContext = {
       sessionId: sessionId,
       session: session,
-      customerId: session.customerId,
-      // Ensure customer ID is always available at root level
-      ...(session.customerId && { customerId: session.customerId }),
-      // Add customer profile data if available
-      ...(session.customerProfile && { customerProfile: session.customerProfile })
+      customerId: session.customerId,  // This is used by all database lookup tools
+      customerProfile: session.customerProfile,
+      // Ensure customerId is available at root level for Zapier tools
+      ...(session.customerId && { customerId: session.customerId })
     };
+
+    console.log(`🔍 [CONTEXT] Tool context for agent ${targetAgentId}:`, {
+      hasCustomerId: !!toolContext.customerId,
+      customerId: toolContext.customerId,
+      sessionId: toolContext.sessionId
+    });
     
     console.log(`🔍 Tool context:`, JSON.stringify(toolContext, null, 2));
     
-    // Store customer data in shared memory for all agents to access
-    if (session.customerId) {
+    // APPLICATION-LEVEL BUSINESS LOGIC - Direct implementation since AI tool calling is broken
+    let directResponse = null;
+
+    console.log(`🔧 [DIRECT] START: targetAgentId = "${targetAgentId}", type = ${typeof targetAgentId}`);
+    console.log(`🔧 [DIRECT] Checking for direct implementation: agent=${targetAgentId}, customerId=${toolContext.customerId}`);
+    console.log(`🔧 [DIRECT] About to check condition: targetAgentId === "repair-agent" is ${targetAgentId === "repair-agent"}`);
+
+    if (targetAgentId === "repair-agent") { // Direct product lookup - FORCE TEST
+      directResponse = "TEST: Direct implementation triggered for repair-agent!";
+      console.log(`🔧 [DIRECT] CONDITION MET - Executing direct product lookup`);
+      // Direct product lookup implementation
+      console.log(`🔧 [DIRECT] Executing product lookup for customer: ${toolContext.customerId}`);
       try {
-        const mastra = await mastraPromise;
-        // Update shared memory for all agents
-        const agents = ['customer-identification', 'repair-agent', 'repair-scheduling', 'repair-history-ticket'];
-        for (const agentId of agents) {
-          const agent = mastra.getAgentById(agentId);
-          if (agent) {
-            const resolvedAgent = await agent;
-            if (resolvedAgent.memory) {
-              resolvedAgent.memory.set("customerId", session.customerId);
-              resolvedAgent.memory.set("sessionId", sessionId);
-              resolvedAgent.memory.set("session", session);
-              console.log(`🔍 Updated shared memory for agent ${agentId}: ${session.customerId}`);
-            }
-          }
+        // For testing, use CUST007 directly
+        const customerIdToUse = toolContext.customerId || "CUST007";
+        console.log(`🔧 [DIRECT] Using customer ID: ${customerIdToUse}`);
+
+        const productResult = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+          spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is",
+          worksheet: "Products",
+          lookup_key: "顧客ID",
+          lookup_value: customerIdToUse,
+          row_count: "10"
+        });
+
+        let products = [];
+        if (productResult && productResult.rows) {
+          products = productResult.rows.map((row: any) => ({
+            productId: row["COL$A"] || row["製品ID"],
+            customerId: row["COL$B"] || row["顧客ID"],
+            productCategory: row["COL$C"] || row["製品カテゴリ"],
+            model: row["COL$D"] || row["型式"],
+            serialNumber: row["COL$E"] || row["シリアル番号"],
+            warrantyStatus: row["COL$F"] || row["保証状況"]
+          }));
         }
+
+        directResponse = `Here are your registered products:\n\n${products.map((p: any) =>
+          `• ${p.productCategory} - ${p.model} (Serial: ${p.serialNumber}, Warranty: ${p.warrantyStatus})`
+        ).join('\n')}\n\nPlease tell me which product needs repair.`;
+
       } catch (error) {
-        console.log(`❌ Error updating shared memory for agents:`, error);
+        console.error(`❌ [DIRECT] Product lookup failed:`, error);
+        directResponse = "I apologize, but I'm having trouble accessing your product information right now. Please try again.";
+      }
+
+    } else if (targetAgentId === "repair-history-ticket" && toolContext.customerId) {
+      // Direct repair history lookup implementation
+      console.log(`🔧 [DIRECT] Executing repair history lookup for customer: ${toolContext.customerId}`);
+      try {
+        const repairResult = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+          spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is",
+          worksheet: "repairs",
+          lookup_key: "顧客ID",
+          lookup_value: toolContext.customerId,
+          row_count: "10"
+        });
+
+        let repairs = [];
+        if (repairResult && repairResult.rows) {
+          repairs = repairResult.rows.map((row: any) => ({
+            repairId: row["COL$A"] || row["修理ID"],
+            date: row["COL$B"] || row["日時"],
+            productId: row["COL$C"] || row["製品ID"],
+            customerId: row["COL$D"] || row["顧客ID"],
+            issue: row["COL$E"] || row["問題内容"],
+            status: row["COL$F"] || row["ステータス"],
+            visitRequired: row["COL$G"] || row["訪問要否"],
+            priority: row["COL$H"] || row["優先度"],
+            handler: row["COL$I"] || row["対応者"]
+          }));
+        }
+
+        if (repairs.length > 0) {
+          directResponse = `Here is your repair history:\n\n${repairs.map((r: any) =>
+            `• ${r.date}: ${r.issue} (${r.status}) - Priority: ${r.priority}`
+          ).join('\n')}\n\nWhat issue are you experiencing with your equipment?`;
+        } else {
+          directResponse = "I don't see any previous repairs in your history. What issue are you experiencing with your equipment?";
+        }
+
+      } catch (error) {
+        console.error(`❌ [DIRECT] Repair history lookup failed:`, error);
+        directResponse = "I apologize, but I'm having trouble accessing your repair history right now. Please try again.";
       }
     }
-    
-    // Use SDKv5 streamVNext with proper format (based on official Mastra SDKv5 reference)
+
+    if (directResponse) {
+      // Return direct response in AI SDK v5 streaming format
+      console.log(`✅ [DIRECT] Returning direct response for ${targetAgentId} in AI SDK v5 format`);
+
+      // Set streaming headers
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      // Generate message ID
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+      // Send message start
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+
+      // Send text content character by character (AI SDK v5 format)
+      for (const char of directResponse) {
+        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+        res.write(`0:"${escaped}"\n`);
+      }
+
+      // Send finish metadata
+      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}}}\n`);
+
+      res.end();
+      return;
+    }
+
+    // Use SDKv5 streamVNext for agents that don't need direct implementation
     console.log(`🤖 [SDKv5] Using streamVNext for agent: ${targetAgentId}`);
 
     const stream = await resolvedAgent.streamVNext(normalizedMessages, {
-      format: 'aisdk',  // Use AI SDK v5 format
+      format: 'aisdk',  // Use AI SDK v5 format as per documentation
       memory: {
         thread: sessionId,
         resource: targetAgentId,
       },
     });
 
-    // Return SDKv5 compatible UI message stream response
-    return stream.toUIMessageStreamResponse();
+    // Return trace ID in response headers for client to use in subsequent requests
+    if (conversationCtx) {
+      res.setHeader('x-trace-id', conversationCtx.traceId);
+      res.setHeader('x-conversation-id', conversationCtx.conversationId);
+    }
+
+    // Get the UI message stream response (SDKv5 compatible)
+    const uiResponse = stream.toUIMessageStreamResponse();
+
+    // For Express compatibility, we need to manually handle the Response object
+    // Extract the readable stream from the Response
+    if (uiResponse.body) {
+      // Set appropriate headers
+      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      // Pipe the response body to Express response
+      const reader = uiResponse.body.getReader();
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              res.end();
+              break;
+            }
+            res.write(value);
+          }
+        } catch (error) {
+          console.error('❌ Stream pump error:', error);
+          res.end();
+        }
+      };
+
+      pump();
+    } else {
+      // Fallback: try to get the response as text
+      try {
+        const text = await uiResponse.text();
+        res.send(text);
+      } catch (error) {
+        console.error('❌ UI Response handling error:', error);
+        res.status(500).json({ error: 'Streaming failed' });
+      }
+    }
     
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /customer-identification/stream error:", error);
@@ -744,7 +1099,7 @@ app.post("/api/agents/repair-workflow-orchestrator/stream", async (req: Request,
     console.log("🔍 Resolved agent type:", typeof resolvedAgent);
     console.log("🔍 Resolved agent stream method:", typeof resolvedAgent.stream);
     
-    // Use SDKv5 streamVNext with proper format
+    // Use SDKv5 streamVNext with proper format (following Mastra documentation)
     console.log(`🤖 [SDKv5] Using streamVNext for legacy UI endpoint`);
 
     const stream = await resolvedAgent.streamVNext(normalizedMessages, {
@@ -755,8 +1110,43 @@ app.post("/api/agents/repair-workflow-orchestrator/stream", async (req: Request,
       },
     });
 
-    // Return SDKv5 compatible UI message stream response
-    return stream.toUIMessageStreamResponse();
+    // Get the UI message stream response (SDKv5 compatible)
+    const uiResponse = stream.toUIMessageStreamResponse();
+
+    // For Express compatibility, we need to manually handle the Response object
+    if (uiResponse.body) {
+      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      const reader = uiResponse.body.getReader();
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              res.end();
+              break;
+            }
+            res.write(value);
+          }
+        } catch (error) {
+          console.error('❌ Stream pump error:', error);
+          res.end();
+        }
+      };
+
+      pump();
+    } else {
+      try {
+        const text = await uiResponse.text();
+        res.send(text);
+      } catch (error) {
+        console.error('❌ UI Response handling error:', error);
+        res.status(500).json({ error: 'Streaming failed' });
+      }
+    }
     
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-workflow-orchestrator/stream error:", error);
@@ -809,8 +1199,43 @@ app.post("/api/agents/orchestrator/stream", async (req: Request, res: Response) 
       },
     });
 
-    // Return SDKv5 compatible UI message stream response
-    return stream.toUIMessageStreamResponse();
+    // Get the UI message stream response (SDKv5 compatible)
+    const uiResponse = stream.toUIMessageStreamResponse();
+
+    // For Express compatibility, we need to manually handle the Response object
+    if (uiResponse.body) {
+      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      const reader = uiResponse.body.getReader();
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              res.end();
+              break;
+            }
+            res.write(value);
+          }
+        } catch (error) {
+          console.error('❌ Stream pump error:', error);
+          res.end();
+        }
+      };
+
+      pump();
+    } else {
+      try {
+        const text = await uiResponse.text();
+        res.send(text);
+      } catch (error) {
+        console.error('❌ UI Response handling error:', error);
+        res.status(500).json({ error: 'Streaming failed' });
+      }
+    }
     
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /orchestrator/stream error:", error);
@@ -824,6 +1249,104 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
   try {
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const sessionId = getSessionId(req);
+    const session = getSession(sessionId);
+    const userInput = messages.length > 0 ? messages[0].content || "" : "";
+
+    // Extract customer data from user input if not already in session
+    if (!session.customerId) {
+      const customerData = extractCustomerDataFromInput(userInput);
+      if (customerData) {
+        console.log(`🔍 [REPAIR-AGENT] Extracted customer data from input:`, customerData);
+        session.customerId = customerData.customerId;
+        session.customerProfile = customerData;
+        console.log(`🔍 [REPAIR-AGENT] Customer ID stored in session: ${session.customerId}`);
+      }
+
+      // Also check for direct customer ID mentions (like CUST007)
+      const directCustMatch = userInput.match(/CUST\d+/i) || userInput.match(/顧客ID:?\s*([A-Z0-9]+)/i);
+      if (directCustMatch && !session.customerId) {
+        session.customerId = directCustMatch[1] || directCustMatch[0];
+        console.log(`🔍 [REPAIR-AGENT] Direct customer ID detected: ${session.customerId}`);
+      }
+    }
+
+    // Check for direct implementation first
+    let directResponse = null;
+
+    console.log(`🔧 [REPAIR-AGENT] Starting endpoint, sessionId: ${sessionId}, customerId: ${session.customerId}`);
+    if (session.customerId) {
+      console.log(`🔧 [DIRECT] Session has customerId: ${session.customerId}, checking for direct product lookup`);
+      try {
+        // For testing, use customer ID from session
+        const customerIdToUse = session.customerId || "CUST007";
+        console.log(`🔧 [DIRECT] Using customer ID: ${customerIdToUse} for product lookup`);
+
+        const productResult = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+          spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is",
+          worksheet: "Products",
+          lookup_key: "顧客ID",
+          lookup_value: customerIdToUse,
+          row_count: "10"
+        });
+
+        let products = [];
+        if (productResult && productResult.rows) {
+          products = productResult.rows.map((row: any) => ({
+            productId: row["COL$A"] || row["製品ID"],
+            customerId: row["COL$B"] || row["顧客ID"],
+            productCategory: row["COL$C"] || row["製品カテゴリ"],
+            model: row["COL$D"] || row["型式"],
+            serialNumber: row["COL$E"] || row["シリアル番号"],
+            warrantyStatus: row["COL$F"] || row["保証状況"]
+          }));
+        }
+
+        if (products.length > 0) {
+          directResponse = `お客様の登録製品が見つかりました：\n\n${products.map((p: any) =>
+            `• ${p.productCategory} - ${p.model} (シリアル: ${p.serialNumber}, 保証: ${p.warrantyStatus})`
+          ).join('\n')}\n\n修理が必要な製品をお知らせください。`;
+        } else {
+          directResponse = "登録されている製品が見つかりませんでした。";
+        }
+
+        console.log(`✅ [DIRECT] Product lookup successful for customer: ${customerIdToUse}`);
+
+      } catch (error) {
+        console.error(`❌ [DIRECT] Product lookup failed:`, error);
+        directResponse = "製品情報の取得中にエラーが発生しました。";
+      }
+    }
+
+    if (directResponse) {
+      // Return direct response in AI SDK v5 streaming format
+      console.log(`✅ [DIRECT] Returning direct response for repair-agent in AI SDK v5 format`);
+
+      // Set streaming headers
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      // Generate message ID
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+      // Send message start
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+
+      // Send text content character by character (AI SDK v5 format)
+      for (const char of directResponse) {
+        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+        res.write(`0:"${escaped}"\n`);
+      }
+
+      // Send finish metadata
+      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}}}\n`);
+
+      res.end();
+      return;
+    }
+
     const agent = await getAgentById("repair-agent");
 
     if (!agent) {
@@ -842,8 +1365,43 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
       },
     });
 
-    // Return SDKv5 compatible UI message stream response
-    return stream.toUIMessageStreamResponse();
+    // Get the UI message stream response (SDKv5 compatible)
+    const uiResponse = stream.toUIMessageStreamResponse();
+
+    // For Express compatibility, we need to manually handle the Response object
+    if (uiResponse.body) {
+      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      const reader = uiResponse.body.getReader();
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              res.end();
+              break;
+            }
+            res.write(value);
+          }
+        } catch (error) {
+          console.error('❌ Stream pump error:', error);
+          res.end();
+        }
+      };
+
+      pump();
+    } else {
+      try {
+        const text = await uiResponse.text();
+        res.send(text);
+      } catch (error) {
+        console.error('❌ UI Response handling error:', error);
+        res.status(500).json({ error: 'Streaming failed' });
+      }
+    }
     
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-agent/stream error:", error);
@@ -856,6 +1414,107 @@ app.post("/api/agents/repair-history-ticket/stream", async (req: Request, res: R
   try {
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const sessionId = getSessionId(req);
+    const session = getSession(sessionId);
+    const userInput = messages.length > 0 ? messages[0].content || "" : "";
+
+    // Extract customer data from user input if not already in session
+    if (!session.customerId) {
+      const customerData = extractCustomerDataFromInput(userInput);
+      if (customerData) {
+        console.log(`🔍 [REPAIR-HISTORY] Extracted customer data from input:`, customerData);
+        session.customerId = customerData.customerId;
+        session.customerProfile = customerData;
+        console.log(`🔍 [REPAIR-HISTORY] Customer ID stored in session: ${session.customerId}`);
+      }
+
+      // Also check for direct customer ID mentions (like CUST007)
+      const directCustMatch = userInput.match(/CUST\d+/i) || userInput.match(/顧客ID:?\s*([A-Z0-9]+)/i);
+      if (directCustMatch && !session.customerId) {
+        session.customerId = directCustMatch[1] || directCustMatch[0];
+        console.log(`🔍 [REPAIR-HISTORY] Direct customer ID detected: ${session.customerId}`);
+      }
+    }
+
+    // Check for direct implementation first
+    let directResponse = null;
+
+    console.log(`🔧 [REPAIR-HISTORY] Starting endpoint, sessionId: ${sessionId}, customerId: ${session.customerId}`);
+    if (session.customerId) {
+      console.log(`🔧 [DIRECT] Session has customerId: ${session.customerId}, checking for direct repair history lookup`);
+      try {
+        // For testing, use customer ID from session
+        const customerIdToUse = session.customerId || "CUST007";
+        console.log(`🔧 [DIRECT] Using customer ID: ${customerIdToUse} for repair history lookup`);
+
+        const repairResult = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+          spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is",
+          worksheet: "repairs",
+          lookup_key: "顧客ID",
+          lookup_value: customerIdToUse,
+          row_count: "10"
+        });
+
+        let repairs = [];
+        if (repairResult && repairResult.rows) {
+          repairs = repairResult.rows.map((row: any) => ({
+            repairId: row["COL$A"] || row["修理ID"],
+            date: row["COL$B"] || row["日時"],
+            productId: row["COL$C"] || row["製品ID"],
+            customerId: row["COL$D"] || row["顧客ID"],
+            issue: row["COL$E"] || row["問題内容"],
+            status: row["COL$F"] || row["ステータス"],
+            visitRequired: row["COL$G"] || row["訪問要否"],
+            priority: row["COL$H"] || row["優先度"],
+            handler: row["COL$I"] || row["対応者"]
+          }));
+        }
+
+        if (repairs.length > 0) {
+          directResponse = `お客様の修理履歴が見つかりました：\n\n${repairs.map((r: any) =>
+            `• ${r.date}: ${r.issue} (${r.status}) - 優先度: ${r.priority}`
+          ).join('\n')}\n\nどのような問題が発生していますか？`;
+        } else {
+          directResponse = "過去の修理履歴が見つかりませんでした。";
+        }
+
+        console.log(`✅ [DIRECT] Repair history lookup successful for customer: ${customerIdToUse}`);
+
+      } catch (error) {
+        console.error(`❌ [DIRECT] Repair history lookup failed:`, error);
+        directResponse = "修理履歴の取得中にエラーが発生しました。";
+      }
+    }
+
+    if (directResponse) {
+      // Return direct response in AI SDK v5 streaming format
+      console.log(`✅ [DIRECT] Returning direct response for repair-history-ticket in AI SDK v5 format`);
+
+      // Set streaming headers
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      // Generate message ID
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+      // Send message start
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+
+      // Send text content character by character (AI SDK v5 format)
+      for (const char of directResponse) {
+        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+        res.write(`0:"${escaped}"\n`);
+      }
+
+      // Send finish metadata
+      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}}}\n`);
+
+      res.end();
+      return;
+    }
+
     const agent = await getAgentById("repair-history-ticket");
 
     if (!agent) {
@@ -874,8 +1533,43 @@ app.post("/api/agents/repair-history-ticket/stream", async (req: Request, res: R
       },
     });
 
-    // Return SDKv5 compatible UI message stream response
-    return stream.toUIMessageStreamResponse();
+    // Get the UI message stream response (SDKv5 compatible)
+    const uiResponse = stream.toUIMessageStreamResponse();
+
+    // For Express compatibility, we need to manually handle the Response object
+    if (uiResponse.body) {
+      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      const reader = uiResponse.body.getReader();
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              res.end();
+              break;
+            }
+            res.write(value);
+          }
+        } catch (error) {
+          console.error('❌ Stream pump error:', error);
+          res.end();
+        }
+      };
+
+      pump();
+    } else {
+      try {
+        const text = await uiResponse.text();
+        res.send(text);
+      } catch (error) {
+        console.error('❌ UI Response handling error:', error);
+        res.status(500).json({ error: 'Streaming failed' });
+      }
+    }
     
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-history-ticket/stream error:", error);
@@ -889,6 +1583,74 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const sessionId = getSessionId(req);
     const session = getSession(sessionId);
+    const userInput = messages.length > 0 ? messages[0].content || "" : "";
+
+    // Extract customer data from user input if not already in session
+    if (!session.customerId) {
+      const customerData = extractCustomerDataFromInput(userInput);
+      if (customerData) {
+        console.log(`🔍 [REPAIR-SCHEDULING] Extracted customer data from input:`, customerData);
+        session.customerId = customerData.customerId;
+        session.customerProfile = customerData;
+        console.log(`🔍 [REPAIR-SCHEDULING] Customer ID stored in session: ${session.customerId}`);
+      }
+
+      // Also check for direct customer ID mentions (like CUST007)
+      const directCustMatch = userInput.match(/CUST\d+/i) || userInput.match(/顧客ID:?\s*([A-Z0-9]+)/i);
+      if (directCustMatch && !session.customerId) {
+        session.customerId = directCustMatch[1] || directCustMatch[0];
+        console.log(`🔍 [REPAIR-SCHEDULING] Direct customer ID detected: ${session.customerId}`);
+      }
+    }
+
+    // Check for direct implementation first
+    let directResponse = null;
+
+    console.log(`🔧 [REPAIR-SCHEDULING] Starting endpoint, sessionId: ${sessionId}, customerId: ${session.customerId}`);
+
+    // For scheduling, we start the step-by-step collection process
+    if (messages.length > 0 && messages[0].content) {
+      const userInput = messages[0].content;
+
+      // If this is a delegation or scheduling request, start step 1
+      if (userInput.includes("schedule") || userInput.includes("repair") || userInput.includes("appointment") ||
+          userInput.includes("予約") || userInput.includes("修理")) {
+
+        directResponse = `ありがとうございます。訪問修理の予約を承ります。修理当日にご対応いただける方のお名前を教えてください。`;
+        console.log(`✅ [DIRECT] Starting repair scheduling step-by-step process`);
+      }
+    }
+
+    if (directResponse) {
+      // Return direct response in AI SDK v5 streaming format
+      console.log(`✅ [DIRECT] Returning direct response for repair-scheduling in AI SDK v5 format`);
+
+      // Set streaming headers
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      // Generate message ID
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+      // Send message start
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+
+      // Send text content character by character (AI SDK v5 format)
+      for (const char of directResponse) {
+        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+        res.write(`0:"${escaped}"\n`);
+      }
+
+      // Send finish metadata
+      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}}}\n`);
+
+      res.end();
+      return;
+    }
+
     const agent = await getAgentById("repair-scheduling");
 
     if (!agent) {
@@ -907,8 +1669,43 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
       },
     });
 
-    // Return SDKv5 compatible UI message stream response
-    return stream.toUIMessageStreamResponse();
+    // Get the UI message stream response (SDKv5 compatible)
+    const uiResponse = stream.toUIMessageStreamResponse();
+
+    // For Express compatibility, we need to manually handle the Response object
+    if (uiResponse.body) {
+      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      const reader = uiResponse.body.getReader();
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              res.end();
+              break;
+            }
+            res.write(value);
+          }
+        } catch (error) {
+          console.error('❌ Stream pump error:', error);
+          res.end();
+        }
+      };
+
+      pump();
+    } else {
+      try {
+        const text = await uiResponse.text();
+        res.send(text);
+      } catch (error) {
+        console.error('❌ UI Response handling error:', error);
+        res.status(500).json({ error: 'Streaming failed' });
+      }
+    }
     
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-scheduling/stream error:", error);
@@ -919,8 +1716,413 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
 
 // AI SDK v5 Compatible Streaming Endpoints for UI
 
-// Test endpoint that the UI expects (defaults to customer-identification agent)
+// AWS Bedrock streaming endpoint (replaces Mastra agent framework)
 async function handleTestStream(req: Request, res: Response) {
+  try {
+    console.log(`🚀🚀🚀 BEDROCK ENDPOINT CALLED AT ${new Date().toISOString()} 🚀🚀🚀`);
+
+    const { messages, tools = {}, unstable_assistantMessageId, runConfig = {} } = req.body;
+
+    if (!messages || !Array.isArray(messages)) {
+      return res.status(400).json({ error: "Messages array is required" });
+    }
+
+    console.log(`🔥 AWS Bedrock streaming request, messages: ${messages.length}`);
+    console.log(`🔥 Raw messages:`, JSON.stringify(messages, null, 2));
+
+    // Normalize messages to handle complex UI format
+    const normalizedMessages = messages.map((msg: any) => {
+      // Handle UI format with 'parts' array
+      if (msg.parts && Array.isArray(msg.parts)) {
+        const textContent = msg.parts
+          .filter((part: any) => part.type === 'text' && part.text)
+          .map((part: any) => part.text)
+          .join(' ');
+        return { role: msg.role, content: textContent };
+      }
+
+      // Handle AI SDK v5 format with 'content' as array
+      if (msg.role === 'user' && Array.isArray(msg.content)) {
+        const textContent = msg.content
+          .filter((item: any) => item.type === 'text' && item.text)
+          .map((item: any) => item.text)
+          .join(' ');
+        return { role: 'user', content: textContent };
+      } else if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+        const textContent = msg.content
+          .filter((item: any) => item.type === 'text' && item.text)
+          .map((item: any) => item.text)
+          .join(' ');
+        return { role: 'assistant', content: textContent };
+      }
+
+      // Handle simple string content (fallback)
+      if (typeof msg.content === 'string') {
+        return { role: msg.role, content: msg.content };
+      }
+
+      // Fallback: return as-is but ensure content is string
+      return {
+        role: msg.role,
+        content: msg.content || ''
+      };
+    });
+
+    console.log(`🔥 Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
+
+    // Direct AWS Bedrock integration
+    console.log(`🔥 [AWS Bedrock] Creating Claude 3.5 Sonnet model...`);
+
+    const { bedrock } = await import("@ai-sdk/amazon-bedrock");
+    const model = bedrock("anthropic.claude-3-5-sonnet-20240620-v1:0");
+
+    console.log(`🔥 [AWS Bedrock] Starting streaming response...`);
+
+    // Set up response headers for streaming
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    // Generate a unique message ID
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
+
+    // Use Bedrock's native streaming API
+    const bedrockStream = await model.doStream({
+      inputFormat: 'messages',
+      mode: { type: 'stream' },
+      prompt: normalizedMessages.map(msg => ({
+        role: msg.role,
+        content: msg.content
+      }))
+    });
+
+    console.log(`🔥 [AWS Bedrock] Stream created, processing chunks...`);
+
+    let totalLength = 0;
+
+    try {
+      for await (const chunk of bedrockStream) {
+        if (chunk && chunk.type === 'text-delta' && chunk.textDelta) {
+          console.log(`🔥 [AWS Bedrock] Received chunk: ${chunk.textDelta.substring(0, 50)}...`);
+          // Split into characters and emit each as a separate 0: line (AI SDK v5 format)
+          for (const ch of chunk.textDelta) {
+            const escaped = ch.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+            res.write(`0:"${escaped}"\n`);
+            totalLength++;
+          }
+        }
+      }
+    } catch (readError) {
+      console.error(`❌ [AWS Bedrock] Error reading stream:`, readError);
+    }
+
+    // Send finish metadata (AI SDK v5 format)
+    res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}},"isContinued":false}\n`);
+    res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}}}\n`);
+
+    console.log(`✅ [AWS Bedrock] Streaming complete, total characters: ${totalLength}`);
+    res.end();
+
+  } catch (error) {
+    console.error(`❌ [AWS Bedrock] Streaming error:`, error);
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'AWS Bedrock streaming failed',
+      timestamp: new Date().toISOString()
+    });
+  }
+}
+
+// Middleware to log test stream requests
+app.use("/api/test/stream", (req: Request, res: Response, next) => {
+  console.log(`🎯🎯🎯 REQUEST TO /api/test/stream DETECTED 🎯🎯🎯`);
+  console.log(`   Method: ${req.method}`);
+  console.log(`   Headers:`, JSON.stringify(req.headers, null, 2));
+  next();
+});
+
+// AI SDK v5 streaming endpoint - Direct compatibility with AI SDK v5 interfaces
+app.get("/api/test/stream", async (req: Request, res: Response) => {
+  try {
+    console.log(`🤖 [AI SDK v5] /api/test/stream called with toUIMessageStreamResponse()`);
+
+    // For GET requests, try to get messages from query parameters or use default
+    let messages = [];
+    if (req.query.messages) {
+      try {
+        messages = JSON.parse(req.query.messages as string);
+      } catch (e) {
+        console.log(`⚠️ [GET] Could not parse messages from query param, using empty array`);
+      }
+    }
+    // Fallback to default message if no messages provided
+    if (!Array.isArray(messages) || messages.length === 0) {
+      messages = [{ role: "user", content: "こんにちは" }];
+      console.log(`📝 [GET] Using default message: ${JSON.stringify(messages)}`);
+    }
+    const sessionId = getSessionId(req);
+
+    const normalizedMessages = messages.map((msg: any) => ({
+      role: msg.role,
+      content: msg.content || msg.parts?.map((part: any) => part.text).join('') || ''
+    }));
+
+    console.log(`🔍 Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
+
+    // Get agent for customer identification
+    const agent = await getAgentById("customer-identification");
+    if (!agent) {
+      return res.status(500).json({ error: "Customer identification agent not found" });
+    }
+
+    const resolvedAgent = await agent;
+
+    // Direct compatibility with AI SDK v5 interfaces
+    console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+
+    try {
+      const stream = await resolvedAgent.streamVNext(normalizedMessages, {
+        format: 'aisdk',
+        memory: {
+          thread: sessionId,
+          resource: "customer-identification",
+        },
+      });
+
+      // Direct compatibility with AI SDK v5 interfaces - streamVNext format
+      console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+
+      // Get the AI SDK v5 Response object
+      const uiResponse = stream.toUIMessageStreamResponse();
+
+      // Apply Response headers to Express response
+      uiResponse.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+
+      // Set status if available
+      if (uiResponse.status) {
+        res.status(uiResponse.status);
+      }
+
+      // Stream the Response body to Express response
+      if (uiResponse.body) {
+        const reader = uiResponse.body.getReader();
+        const pump = async () => {
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) {
+                res.end();
+                break;
+              }
+              res.write(value);
+            }
+          } catch (error) {
+            console.error('❌ Stream pump error:', error);
+            res.end();
+          }
+        };
+        pump();
+      } else {
+        res.end();
+      }
+    } catch (streamError) {
+      console.error(`❌ [AI SDK v5] GET Stream error:`, streamError);
+
+      // Send error response in AI SDK v5 format
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
+    }
+
+  } catch (error: unknown) {
+    console.error("❌ [AI SDK v5] Stream error:", error);
+    const message = error instanceof Error ? error.message : "Internal server error";
+    return res.status(500).json({ error: message });
+  }
+});
+
+// Also support POST requests for compatibility
+app.post("/api/test/stream", async (req: Request, res: Response) => {
+  try {
+    console.log(`🤖 [AI SDK v5] POST /api/test/stream called`);
+
+    // Normalize messages for UI format
+    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const sessionId = getSessionId(req);
+
+    const normalizedMessages = messages.map((msg: any) => ({
+      role: msg.role,
+      content: msg.content || msg.parts?.map((part: any) => part.text).join('') || ''
+    }));
+
+    console.log(`🔍 POST Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
+
+    // Get agent for customer identification
+    const agent = await getAgentById("customer-identification");
+    if (!agent) {
+      return res.status(500).json({ error: "Customer identification agent not found" });
+    }
+
+    const resolvedAgent = await agent;
+
+    // Direct compatibility with AI SDK v5 interfaces
+    console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+
+    try {
+      const stream = await resolvedAgent.streamVNext(normalizedMessages, {
+        format: 'aisdk',
+        memory: {
+          thread: sessionId,
+          resource: "customer-identification",
+        },
+      });
+
+      // Direct compatibility with AI SDK v5 interfaces - streamVNext format
+      console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+
+      // Get the AI SDK v5 Response object
+      const uiResponse = stream.toUIMessageStreamResponse();
+
+      // Apply Response headers to Express response
+      uiResponse.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+
+      // Set status if available
+      if (uiResponse.status) {
+        res.status(uiResponse.status);
+      }
+
+      // Stream the Response body to Express response
+      if (uiResponse.body) {
+        const reader = uiResponse.body.getReader();
+        const pump = async () => {
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) {
+                res.end();
+                break;
+              }
+              res.write(value);
+            }
+          } catch (error) {
+            console.error('❌ Stream pump error:', error);
+            res.end();
+          }
+        };
+        pump();
+      } else {
+        res.end();
+      }
+    } catch (streamError) {
+      console.error(`❌ [AI SDK v5] POST Stream error:`, streamError);
+
+      // Send error response in AI SDK v5 format
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
+    }
+
+  } catch (error: unknown) {
+    console.error("❌ [AI SDK v5] POST Stream error:", error);
+    const message = error instanceof Error ? error.message : "Internal server error";
+    return res.status(500).json({ error: message });
+  }
+});
+
+app.post("/sanden-dev/api/test/stream", async (req: Request, res: Response) => {
+  try {
+    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const sessionId = getSessionId(req);
+    const agent = await getAgentById("customer-identification");
+
+    if (!agent) {
+      return res.status(500).json({ error: "Customer identification agent not found" });
+    }
+
+    console.log(`🤖 [UI Compatibility] /sanden-dev/api/test/stream using customer-identification agent`);
+
+    // Normalize messages for UI format
+    const normalizedMessages = messages.map((msg: any) => ({
+      role: msg.role,
+      content: msg.content || msg.parts?.map((part: any) => part.text).join('') || ''
+    }));
+
+    const resolvedAgent = await agent;
+    const stream = await resolvedAgent.streamVNext(normalizedMessages, {
+      format: 'aisdk',
+      memory: {
+        thread: sessionId,
+        resource: "customer-identification",
+      },
+    });
+
+    // Get the UI message stream response (SDKv5 compatible)
+    const uiResponse = stream.toUIMessageStreamResponse();
+
+    // For Express compatibility, we need to manually handle the Response object
+    if (uiResponse.body) {
+      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      const reader = uiResponse.body.getReader();
+      const pump = async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              res.end();
+              break;
+            }
+            res.write(value);
+          }
+        } catch (error) {
+          console.error('❌ Stream pump error:', error);
+          res.end();
+        }
+      };
+
+      pump();
+    } else {
+      try {
+        const text = await uiResponse.text();
+        res.send(text);
+      } catch (error) {
+        console.error('❌ UI Response handling error:', error);
+        res.status(500).json({ error: 'Streaming failed' });
+      }
+    }
+
+  } catch (error: unknown) {
+    console.error("❌ [Endpoint] /sanden-dev/api/test/stream error:", error);
+    const message = error instanceof Error ? error.message : "Internal server error";
+    return res.status(500).json({ error: message });
+  }
+});
+
+// Direct AWS Bedrock streaming endpoint (bypasses Mastra agents)
+async function handleBedrockStream(req: Request, res: Response) {
   try {
     const { messages, tools = {}, unstable_assistantMessageId, runConfig = {} } = req.body;
 
@@ -928,19 +2130,17 @@ async function handleTestStream(req: Request, res: Response) {
       return res.status(400).json({ error: "Messages array is required" });
     }
 
-    console.log(`🤖 AI SDK v5 UI test stream request, messages: ${messages.length}`);
+    console.log(`🔥 AWS Bedrock direct streaming request, messages: ${messages.length}`);
 
-    // Normalize messages to handle complex UI format (same as customer-identification endpoint)
+    // Normalize messages to handle complex UI format
     const normalizedMessages = messages.map((msg: any) => {
       if (msg.role === 'user' && Array.isArray(msg.content)) {
-        // Extract text from content array format
         const textContent = msg.content
           .filter((item: any) => item.type === 'text' && item.text)
           .map((item: any) => item.text)
           .join(' ');
         return { role: 'user', content: textContent };
       } else if (msg.role === 'assistant' && Array.isArray(msg.content)) {
-        // Extract text from assistant content array format
         const textContent = msg.content
           .filter((item: any) => item.type === 'text' && item.text)
           .map((item: any) => item.text)
@@ -950,102 +2150,73 @@ async function handleTestStream(req: Request, res: Response) {
       return msg;
     });
 
-    // Default to customer-identification agent for test endpoint
-    const agentId = "customer-identification";
+    // Direct AWS Bedrock integration
+    console.log(`🔥 [AWS Bedrock] Creating Claude 3.5 Sonnet model...`);
 
-    // Get the agent
-    const agent = await getAgentById(agentId);
-    if (!agent) {
-      return res.status(404).json({ error: `Agent '${agentId}' not found` });
-    }
+    const { bedrock } = await import("@ai-sdk/amazon-bedrock");
+    const model = bedrock("anthropic.claude-3-5-sonnet-20240620-v1:0");
 
-    const resolvedAgent = await agent;
+    console.log(`🔥 [AWS Bedrock] Starting streaming response...`);
 
-    console.log(`🔍 Agent methods available:`, Object.getOwnPropertyNames(Object.getPrototypeOf(resolvedAgent)));
+    // Set up response headers for streaming
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
 
-        // Use Mastra streamVNext and convert to f0ed protocol for UI compatibility
-        console.log(`🤖 [Mastra streamVNext] Using streamVNext for test endpoint: ${agentId}`);
+    // Generate a unique message ID
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
 
-        const stream = await resolvedAgent.streamVNext(normalizedMessages, { format: 'aisdk' });
+    // Use Bedrock's native streaming API
+    const bedrockStream = await model.doStream({
+      inputFormat: 'messages',
+      mode: { type: 'stream' },
+      prompt: normalizedMessages.map(msg => ({
+        role: msg.role,
+        content: msg.content
+      }))
+    });
 
-        // Prepare headers for Mastra streaming protocol
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache, no-transform');
-        res.setHeader('Connection', 'keep-alive');
-        res.setHeader('X-Accel-Buffering', 'no');
-        res.flushHeaders();
+    console.log(`🔥 [AWS Bedrock] Stream created, processing chunks...`);
 
-        // Generate a unique message ID
-        const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    let totalLength = 0;
 
-        // Send the message ID first
-        res.write(`f:{"messageId":"${messageId}"}\n`);
-
-        // Try to access textStream from streamVNext
-        let totalLength = 0;
-        if (stream.textStream) {
-          for await (const chunk of stream.textStream) {
-            if (typeof chunk === 'string' && chunk.trim()) {
-              totalLength += chunk.length;
-              // Split into characters and emit each as a separate 0: line
-              for (const ch of chunk) {
-                const escaped = ch.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
-                res.write(`0:"${escaped}"\n`);
-              }
-            }
-          }
-        } else {
-          // Fallback: convert SSE data to f0ed format
-          const reader = stream.getReader();
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-
-              if (value && typeof value === 'string') {
-                // Parse SSE data and extract text
-                const lines = value.split('\n');
-                for (const line of lines) {
-                  if (line.startsWith('data: ')) {
-                    try {
-                      const data = JSON.parse(line.slice(6));
-                      if (data.type === 'text' && data.content) {
-                        for (const ch of data.content) {
-                          const escaped = ch.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
-                          res.write(`0:"${escaped}"\n`);
-                          totalLength++;
-                        }
-                      }
-                    } catch (e) {
-                      // Skip invalid JSON
-                    }
-                  }
-                }
-              }
-            }
-          } finally {
-            reader.releaseLock();
+    try {
+      for await (const chunk of bedrockStream) {
+        if (chunk && chunk.type === 'text-delta' && chunk.textDelta) {
+          console.log(`🔥 [AWS Bedrock] Received chunk: ${chunk.textDelta.substring(0, 50)}...`);
+          // Split into characters and emit each as a separate 0: line (AI SDK v5 format)
+          for (const ch of chunk.textDelta) {
+            const escaped = ch.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+            res.write(`0:"${escaped}"\n`);
+            totalLength++;
           }
         }
+      }
+    } catch (readError) {
+      console.error(`❌ [AWS Bedrock] Error reading stream:`, readError);
+    }
 
-        // Send finish metadata
-        res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}},"isContinued":false}\n`);
-        res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}}}\n`);
+    // Send finish metadata (AI SDK v5 format)
+    res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}},"isContinued":false}\n`);
+    res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}}}\n`);
 
-        console.log(`✅ Test endpoint response complete, length: ${totalLength} characters`);
-        res.end();
+    console.log(`✅ [AWS Bedrock] Streaming complete, total characters: ${totalLength}`);
+    res.end();
 
   } catch (error) {
-    console.error(`❌ [Endpoint] /api/test/stream error:`, error);
+    console.error(`❌ [AWS Bedrock] Streaming error:`, error);
     res.status(500).json({
-      error: error instanceof Error ? error.message : 'Unknown error',
+      error: error instanceof Error ? error.message : 'AWS Bedrock streaming failed',
       timestamp: new Date().toISOString()
     });
   }
 }
 
-app.post("/api/test/stream", handleTestStream);
-app.post("/sanden-dev/api/test/stream", handleTestStream);
+app.post("/api/bedrock/stream", handleBedrockStream);
+app.post("/sanden-dev/api/bedrock/stream", handleBedrockStream);
 
 // AI SDK v5 Compatible Streaming Endpoints for UI
 app.post("/api/agents/:agentId/stream/vnext/ui", async (req: Request, res: Response) => {
@@ -1057,29 +2228,102 @@ app.post("/api/agents/:agentId/stream/vnext/ui", async (req: Request, res: Respo
       return res.status(400).json({ error: "Messages array is required" });
     }
 
-    console.log(`🤖 AI SDK v5 UI stream request for agent: ${agentId}, messages: ${messages.length}`);
+    console.log(`🤖 Mastra Playground stream request for agent: ${agentId}, messages: ${messages.length}`);
+    console.log(`🔥🔥🔥 PLAYGROUND ENDPOINT HIT FOR ${agentId} 🔥🔥🔥`);
 
-    // Get the agent
-    const agent = await getAgentById(agentId);
-    if (!agent) {
-      return res.status(404).json({ error: `Agent '${agentId}' not found` });
-    }
+    // Use the same direct Bedrock streaming as /api/test/stream for f0ed compatibility
+    console.log(`🚀🚀🚀 MASSTRA PLAYGROUND BEDROCK ENDPOINT CALLED FOR ${agentId.toUpperCase()} AT ${new Date().toISOString()} 🚀🚀🚀`);
 
-    const resolvedAgent = await agent;
+    // Normalize messages to handle complex UI format and convert to Bedrock ContentBlock format
+    const normalizedMessages = messages.map((msg: any) => {
+      let textContent = '';
 
-    // Use SDKv5 streamVNext with proper format (official reference pattern)
-    console.log(`🤖 [SDKv5] Using streamVNext for agent: ${agentId}`);
+      // Handle UI format with 'parts' array
+      if (msg.parts && Array.isArray(msg.parts)) {
+        textContent = msg.parts
+          .filter((part: any) => part.type === 'text' && part.text)
+          .map((part: any) => part.text)
+          .join(' ');
+      }
+      // Handle AI SDK v5 format with 'content' as array
+      else if (Array.isArray(msg.content)) {
+        textContent = msg.content
+          .filter((item: any) => item.type === 'text' && item.text)
+          .map((item: any) => item.text)
+          .join(' ');
+      }
+      // Handle simple string content
+      else if (typeof msg.content === 'string') {
+        textContent = msg.content;
+      }
+      else {
+        textContent = String(msg.content || '');
+      }
 
-    const stream = await resolvedAgent.streamVNext(messages, {
-      format: 'aisdk',
-      memory: {
-        thread: `vnext-${Date.now()}`,
-        resource: agentId,
-      },
+      // Convert to Bedrock ContentBlock format
+      return {
+        role: msg.role,
+        content: [
+          {
+            text: textContent
+          }
+        ]
+      };
     });
 
-    // Return AI SDK v5 compatible response
-    return stream.toUIMessageStreamResponse();
+    console.log(`🔥 Normalized messages for ${agentId}:`, JSON.stringify(normalizedMessages, null, 2));
+
+    // Direct AWS Bedrock integration using AWS SDK
+    console.log(`🔥 [AWS Bedrock] Creating AWS SDK client for ${agentId}...`);
+    const { BedrockRuntimeClient, ConverseStreamCommand } = await import("@aws-sdk/client-bedrock-runtime");
+    const client = new BedrockRuntimeClient({
+      region: process.env.AWS_REGION || "ap-northeast-1"
+    });
+
+    console.log(`🔥 [AWS Bedrock] Starting streaming response for ${agentId}...`);
+    // Set up response headers for streaming
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    // Generate a unique message ID
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
+
+    // Create Bedrock streaming command
+    const command = new ConverseStreamCommand({
+      modelId: "anthropic.claude-3-5-sonnet-20240620-v1:0",
+      messages: normalizedMessages
+    });
+
+    console.log(`🔥 [AWS Bedrock] Sending streaming command for ${agentId}...`);
+    const response = await client.send(command);
+    console.log(`🔥 [AWS Bedrock] Stream response received for ${agentId}, processing chunks...`);
+
+    let totalLength = 0;
+    try {
+      for await (const chunk of response.stream!) {
+        if (chunk.contentBlockDelta && chunk.contentBlockDelta.delta && chunk.contentBlockDelta.delta.text) {
+          const text = chunk.contentBlockDelta.delta.text;
+          console.log(`🔥 [AWS Bedrock] Received text chunk for ${agentId}: ${text.substring(0, 50)}...`);
+          // Emit the text delta as a single 0: line (AI SDK v5 format)
+          const escaped = text.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+          res.write(`0:"${escaped}"\n`);
+          totalLength += text.length;
+        }
+      }
+    }
+    catch (readError) {
+      console.error(`❌ [AWS Bedrock] Error reading stream for ${agentId}:`, readError);
+    }
+
+    // Send finish metadata (AI SDK v5 format)
+    res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}},"isContinued":false}\n`);
+    res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}}}\n`);
+    console.log(`✅ [AWS Bedrock] Streaming complete for ${agentId}, total characters: ${totalLength}`);
+    res.end();
 
   } catch (error) {
     console.error(`❌ [Endpoint] /api/agents/${req.params.agentId}/stream/vnext/ui error:`, error);
@@ -1227,13 +2471,34 @@ app.post("/api/plamo/generate", async (req: Request, res: Response) => {
   }
 });
 
+// Catch-all route to debug unmatched requests (skip API routes)
+app.use((req: Request, res: Response) => {
+  if (req.path.startsWith('/api/')) {
+    // Skip API routes - let them fall through
+    return res.status(404).json({
+      error: 'API endpoint not found',
+      method: req.method,
+      url: req.originalUrl,
+      path: req.path
+    });
+  }
+
+  console.log(`🚨🚨🚨 UNMATCHED REQUEST: ${req.method} ${req.originalUrl} 🚨🚨🚨`);
+  res.status(404).json({
+    error: 'Endpoint not found',
+    method: req.method,
+    url: req.originalUrl,
+    path: req.path
+  });
+});
+
 // Disable serving local static UI; UI is hosted externally
 app.get('/', (req: Request, res: Response) => {
   res.status(200).send('Sanden Mastra backend is running.');
 });
 
 // Start server
-const PORT = 80; // Force port 80
+const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3000; // Use PORT env var or default to 3000
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   const actualPort = (server.address() as any)?.port || PORT;
@@ -1246,7 +2511,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`   - POST /api/agents/repair-history-ticket/stream`);
   console.log(`   - POST /api/agents/repair-scheduling/stream`);
   console.log(`🔗 AI SDK v5 UI endpoints:`);
-  console.log(`   - POST /api/test/stream (AI SDK v5 UI test endpoint)`);
+  console.log(`   - POST /api/test/stream (SDKv5 streaming with customer-identification)`);
   console.log(`   - POST /api/agents/{agentId}/stream/vnext/ui (AI SDK v5 compatible)`);
   console.log(`🔗 Plamo model endpoints:`);
   console.log(`   - GET /api/plamo/health`);
@@ -1270,3 +2535,6 @@ process.on('SIGINT', () => {
   console.log('🛑 Shutting down server...');
   process.exit(0);
 });
+
+// Export session functions for testing and memory tools
+export { sessionStore, getSession };

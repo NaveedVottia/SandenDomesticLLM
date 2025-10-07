@@ -2,6 +2,7 @@
 // This code should be integrated into the streaming endpoints
 
 import { langfuse } from './dist/integrations/langfuse.js';
+import { v4 as uuidv4 } from 'uuid';
 
 class UILangfuseTracer {
   constructor() {

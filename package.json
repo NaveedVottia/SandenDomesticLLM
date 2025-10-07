@@ -31,6 +31,9 @@
     "@ai-sdk/amazon-bedrock": "^3.0.19",
     "@ai-sdk/openai": "^2.0.30",
     "@aws-sdk/client-bedrock-runtime": "^3.887.0",
+    "@aws-sdk/client-dsql": "^3.901.0",
+    "@aws-sdk/client-rds-data": "^3.901.0",
+    "@aws-sdk/rds-signer": "^3.901.0",
     "@mastra/client-js": "^0.10.21",
     "@mastra/core": "^0.15.3",
     "@mastra/libsql": "^0.13.8",
@@ -45,6 +48,8 @@
     "express": "^5.1.0",
     "http-proxy-middleware": "^3.0.5",
     "langfuse": "2.8.0",
+    "morgan": "^1.10.1",
+    "pg": "^8.16.3",
     "uuid": "^9.0.1",
     "ws": "^8.18.3",
     "zod": "^3.25.76"

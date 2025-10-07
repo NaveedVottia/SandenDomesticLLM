@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sanden Domestic LLM - System Workflow Diagram</title>
+    <script type="module">
+        import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs';
+        mermaid.initialize({
+            startOnLoad: true,
+            theme: 'dark',
+            themeVariables: {
+                background: '#1f2937',
+                primaryColor: '#3b82f6',
+                primaryTextColor: '#ffffff',
+                primaryBorderColor: '#6366f1',
+                lineColor: '#9ca3af',
+                sectionBkgColor: '#374151',
+                altSectionBkgColor: '#4b5563',
+                gridColor: '#6b7280',
+                tertiaryColor: '#1f2937',
+                background: '#111827'
+            },
+            fontFamily: 'arial',
+            fontSize: 14,
+            flowchart: {
+                useMaxWidth: true,
+                htmlLabels: true,
+                curve: 'basis'
+            }
+        });
+    </script>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #1f2937;
+            color: #ffffff;
+        }
+        .header {
+            text-align: center;
+            margin-bottom: 30px;
+            border-bottom: 2px solid #6366f1;
+            padding-bottom: 20px;
+        }
+        .header h1 {
+            color: #3b82f6;
+            margin: 0;
+            font-size: 2.5em;
+        }
+        .header p {
+            color: #9ca3af;
+            margin: 10px 0 0 0;
+            font-size: 1.1em;
+        }
+        .mermaid {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 400px;
+            background-color: #111827;
+            border-radius: 10px;
+            padding: 20px;
+            margin: 20px 0;
+            border: 1px solid #374151;
+        }
+        .info-box {
+            background-color: #374151;
+            border-left: 4px solid #6366f1;
+            padding: 15px;
+            margin: 20px 0;
+            border-radius: 5px;
+        }
+        .info-box h3 {
+            color: #3b82f6;
+            margin-top: 0;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>Sanden Domestic LLM</h1>
+        <p>System Architecture & Workflow Diagram</p>
+    </div>
+
+    <div class="info-box">
+        <h3>System Overview</h3>
+        <p>This diagram illustrates the complete system architecture for the Sanden Domestic LLM, including:</p>
+        <ul>
+            <li><strong>User Interface Layer:</strong> Web/mobile applications and API server</li>
+            <li><strong>Mastra AI Framework:</strong> AI agents for customer identification, repair scheduling, and product management</li>
+            <li><strong>Data Layer:</strong> Aurora DSQL database with Google Workspace integration</li>
+            <li><strong>Security:</strong> IAM authentication, encryption, and session management</li>
+        </ul>
+    </div>
+
+    <div class="mermaid">
+graph TB
+    %% User Interaction Layer
+    subgraph "User Interface Layer"
+        UI[User Interface<br/>Web/Mobile App]
+        API[Express API Server<br/>Port 80]
+    end
+
+    %% Core Application Layer
+    subgraph "Mastra AI Framework"
+        MASTRA[Mastra Server<br/>SDK v5]
+
+        subgraph "AI Agents"
+            CID[Customer Identification Agent<br/>顧客識別エージェント]
+            RA[Repair Agent<br/>製品選択エージェント]
+            RHT[Repair History Ticket Agent<br/>修理履歴エージェント]
+            RS[Repair Scheduling Agent<br/>修理予約エージェント]
+        end
+
+        subgraph "Agent Tools & Integrations"
+            AT[Agent Tools<br/>delegateTo, confirmAndLogRepair<br/>createSchedulingEntry]
+
+            subgraph "External Integrations"
+                LF[Langfuse<br/>Prompt Management & Tracing<br/>Fallback: Hardcoded Prompts]
+                ZMCP[Zapier MCP<br/>Google Workspace Integration<br/>Sheets, Calendar, Drive]
+                AWSBEDROCK[AWS Bedrock<br/>Claude Sonnet/Haiku<br/>AI Model Inference]
+            end
+        end
+    end
+
+    %% Data & Security Layer
+    subgraph "Data Layer"
+        subgraph "Aurora DSQL (PostgreSQL)"
+            ADSQL[Aurora DSQL Cluster<br/>ap-northeast-1 (Tokyo)<br/>Distributed SQL Database]
+
+            subgraph "Database Tables"
+                CT[customers<br/>顧客テーブル]
+                RT[repairs<br/>修理テーブル]
+                PT[products<br/>製品テーブル]
+            end
+        end
+
+        subgraph "Google Workspace"
+            GS[Google Sheets<br/>LOGS Worksheet<br/>Repair Records]
+            GC[Google Calendar<br/>Repair Appointments]
+        end
+    end
+
+    %% Security & Authentication Layer
+    subgraph "Security & Authentication"
+        IAM[IAM Authentication<br/>Token-based Access<br/>15-minute Auto-refresh]
+        SSL[TLS/SSL Encryption<br/>In-Transit Encryption]
+        AES[AES-256 Encryption<br/>At-Rest Encryption]
+        JWT[Session Management<br/>Conversation Tracing]
+    end
+
+    %% Data Flow
+    UI -->|"HTTPS Request"| API
+    API -->|"Stream Request"| MASTRA
+
+    MASTRA --> CID
+    MASTRA --> RA
+    MASTRA --> RHT
+    MASTRA --> RS
+
+    CID -->|"delegateTo Tool"| AT
+    RA -->|"delegateTo Tool"| AT
+    RHT -->|"delegateTo Tool"| AT
+    RS -->|"delegateTo Tool"| AT
+
+    AT -->|"Prompt Retrieval"| LF
+    AT -->|"AI Inference"| AWSBEDROCK
+    AT -->|"Data Operations"| ADSQL
+    AT -->|"Document Storage"| ZMCP
+
+    %% Aurora DSQL Connections
+    ADSQL -->|"IAM Token Auth"| IAM
+    ADSQL -->|"SSL/TLS"| SSL
+    ADSQL -->|"AES-256"| AES
+
+    %% Google Workspace Connections
+    ZMCP --> GS
+    ZMCP --> GC
+    GS -->|"Encrypted Storage"| AES
+    GC -->|"Encrypted Storage"| AES
+
+    %% Agent to Database Flow
+    CID -->|"Customer Lookup"| CT
+    RA -->|"Product Search"| PT
+    RHT -->|"Repair History"| RT
+    RS -->|"Schedule Creation"| RT
+
+    %% Logging and Tracing
+    MASTRA -->|"Trace Logging"| LF
+    AT -->|"Execution Metrics"| LF
+
+    %% Session Management
+    API -->|"Session Tracking"| JWT
+    MASTRA -->|"Conversation Context"| JWT
+
+    %% Styling and Notes
+    classDef aws fill:#FF9900,color:#000
+    classDef google fill:#4285F4,color:#FFF
+    classDef database fill:#663399,color:#FFF
+    classDef security fill:#228B22,color:#FFF
+    classDef agent fill:#DC143C,color:#FFF
+
+    class AWSBEDROCK,IAM,SSL,AES aws
+    class GS,GC,ZMCP google
+    class ADSQL,CT,RT,PT database
+    class LF,JWT security
+    class CID,RA,RHT,RS agent
+
+    %% Flow Labels
+    UI -.->|"1. User Request<br/>'Schedule repair'"| API
+    API -.->|"2. Route to Agent<br/>customer-identification"| MASTRA
+    CID -.->|"3. Detect Intent<br/>'schedule repair'"| AT
+    AT -.->|"4. Delegate to<br/>repair-scheduling"| RS
+    RS -.->|"5. Gather Info<br/>Customer + Machine Details"| AT
+    AT -.->|"6. Query Database<br/>IAM Auth + SSL"| ADSQL
+    ADSQL -.->|"7. Return Data<br/>Encrypted Response"| AT
+    AT -.->|"8. Log to Sheets<br/>Zapier Integration"| GS
+    AT -.->|"9. Create Calendar Event<br/>Automated Scheduling"| GC
+    RS -.->|"10. Confirm Booking<br/>Return to User"| UI
+    </div>
+
+    <div class="info-box">
+        <h3>Key Features</h3>
+        <ul>
+            <li><strong>Multi-Agent Architecture:</strong> Specialized agents for different aspects of the repair workflow</li>
+            <li><strong>Cloud-Native:</strong> AWS Aurora DSQL for reliable, scalable database operations</li>
+            <li><strong>External Integrations:</strong> Google Workspace for calendars and logging, AWS Bedrock for AI inference</li>
+            <li><strong>Enterprise Security:</strong> IAM authentication, TLS/SSL encryption, AES-256 at-rest encryption</li>
+            <li><strong>Workflow Automation:</strong> Complete automation from user request to calendar scheduling</li>
+        </ul>
+    </div>
+
+    <div class="info-box">
+        <h3>Technology Stack</h3>
+        <p><strong>Framework:</strong> Mastra AI SDK v5 | <strong>Database:</strong> Aurora DSQL (PostgreSQL) | <strong>AI:</strong> AWS Bedrock (Claude) | <strong>Integrations:</strong> Zapier MCP, Google Workspace | <strong>Security:</strong> IAM, JWT, TLS/SSL, AES-256</p>
+    </div>
+</body>
+</html>

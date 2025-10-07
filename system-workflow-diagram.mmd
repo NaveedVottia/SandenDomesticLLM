@@ -1,0 +1,123 @@
+graph TB
+    %% User Interaction Layer
+    subgraph "User Interface Layer"
+        UI[User Interface<br/>Web/Mobile App]
+        API[Express API Server<br/>Port 80]
+    end
+
+    %% Core Application Layer
+    subgraph "Mastra AI Framework"
+        MASTRA[Mastra Server<br/>SDK v5]
+
+        subgraph "AI Agents"
+            CID[Customer Identification Agent<br/>顧客識別エージェント]
+            RA[Repair Agent<br/>製品選択エージェント]
+            RHT[Repair History Ticket Agent<br/>修理履歴エージェント]
+            RS[Repair Scheduling Agent<br/>修理予約エージェント]
+        end
+
+        subgraph "Agent Tools & Integrations"
+            AT[Agent Tools<br/>delegateTo, confirmAndLogRepair<br/>createSchedulingEntry]
+
+            subgraph "External Integrations"
+                LF[Langfuse<br/>Prompt Management & Tracing<br/>Fallback: Hardcoded Prompts]
+                ZMCP[Zapier MCP<br/>Google Workspace Integration<br/>Sheets, Calendar, Drive]
+                AWSBEDROCK[AWS Bedrock<br/>Claude Sonnet/Haiku<br/>AI Model Inference]
+            end
+        end
+    end
+
+    %% Data & Security Layer
+    subgraph "Data Layer"
+        subgraph "Aurora DSQL (PostgreSQL)"
+            ADSQL[Aurora DSQL Cluster<br/>ap-northeast-1 (Tokyo)<br/>Distributed SQL Database]
+
+            subgraph "Database Tables"
+                CT[customers<br/>顧客テーブル]
+                RT[repairs<br/>修理テーブル]
+                PT[products<br/>製品テーブル]
+            end
+        end
+
+        subgraph "Google Workspace"
+            GS[Google Sheets<br/>LOGS Worksheet<br/>Repair Records]
+            GC[Google Calendar<br/>Repair Appointments]
+        end
+    end
+
+    %% Security & Authentication Layer
+    subgraph "Security & Authentication"
+        IAM[IAM Authentication<br/>Token-based Access<br/>15-minute Auto-refresh]
+        SSL[TLS/SSL Encryption<br/>In-Transit Encryption]
+        AES[AES-256 Encryption<br/>At-Rest Encryption]
+        JWT[Session Management<br/>Conversation Tracing]
+    end
+
+    %% Data Flow
+    UI -->|"HTTPS Request"| API
+    API -->|"Stream Request"| MASTRA
+
+    MASTRA --> CID
+    MASTRA --> RA
+    MASTRA --> RHT
+    MASTRA --> RS
+
+    CID -->|"delegateTo Tool"| AT
+    RA -->|"delegateTo Tool"| AT
+    RHT -->|"delegateTo Tool"| AT
+    RS -->|"delegateTo Tool"| AT
+
+    AT -->|"Prompt Retrieval"| LF
+    AT -->|"AI Inference"| AWSBEDROCK
+    AT -->|"Data Operations"| ADSQL
+    AT -->|"Document Storage"| ZMCP
+
+    %% Aurora DSQL Connections
+    ADSQL -->|"IAM Token Auth"| IAM
+    ADSQL -->|"SSL/TLS"| SSL
+    ADSQL -->|"AES-256"| AES
+
+    %% Google Workspace Connections
+    ZMCP --> GS
+    ZMCP --> GC
+    GS -->|"Encrypted Storage"| AES
+    GC -->|"Encrypted Storage"| AES
+
+    %% Agent to Database Flow
+    CID -->|"Customer Lookup"| CT
+    RA -->|"Product Search"| PT
+    RHT -->|"Repair History"| RT
+    RS -->|"Schedule Creation"| RT
+
+    %% Logging and Tracing
+    MASTRA -->|"Trace Logging"| LF
+    AT -->|"Execution Metrics"| LF
+
+    %% Session Management
+    API -->|"Session Tracking"| JWT
+    MASTRA -->|"Conversation Context"| JWT
+
+    %% Styling and Notes
+    classDef aws fill:#FF9900,color:#000
+    classDef google fill:#4285F4,color:#FFF
+    classDef database fill:#663399,color:#FFF
+    classDef security fill:#228B22,color:#FFF
+    classDef agent fill:#DC143C,color:#FFF
+
+    class AWSBEDROCK,IAM,SSL,AES aws
+    class GS,GC,ZMCP google
+    class ADSQL,CT,RT,PT database
+    class LF,JWT security
+    class CID,RA,RHT,RS agent
+
+    %% Flow Labels
+    UI -.->|"1. User Request<br/>'Schedule repair'"| API
+    API -.->|"2. Route to Agent<br/>customer-identification"| MASTRA
+    CID -.->|"3. Detect Intent<br/>'schedule repair'"| AT
+    AT -.->|"4. Delegate to<br/>repair-scheduling"| RS
+    RS -.->|"5. Gather Info<br/>Customer + Machine Details"| AT
+    AT -.->|"6. Query Database<br/>IAM Auth + SSL"| ADSQL
+    ADSQL -.->|"7. Return Data<br/>Encrypted Response"| AT
+    AT -.->|"8. Log to Sheets<br/>Zapier Integration"| GS
+    AT -.->|"9. Create Calendar Event<br/>Automated Scheduling"| GC
+    RS -.->|"10. Confirm Booking<br/>Return to User"| UI

@@ -25,23 +25,64 @@ export const repairAgentProductSelection = new Agent({
     ...memoryTools, // Add memory tools
     delegateTo: orchestratorTools.delegateTo, // Add delegateTo tool
   },
-  memory: sharedMemory, // Use shared memory
+  // memory: sharedMemory, // Disabled due to thread resource conflicts
 });
+
+// Fallback instructions for product selection agent (used when Langfuse fails)
+const PRODUCT_SELECTION_FALLBACK = `# Product Selection Agent
+
+## Role
+You are a product selection agent for Sanden Retail Systems. Display customer's registered products and help them select which product needs repair.
+
+## Tools to Use
+1. **hybridGetProductsByCustomerIdTool** - Get registered products from database ("Products" worksheet).
+2. **delegateTo** - Delegate to other agents with customer context.
+
+## Workflow
+1. Get customer information from shared memory
+2. Display customer's registered products using hybridGetProductsByCustomerIdTool ("Products" worksheet)
+3. Help customer select the product that needs repair
+4. When product is selected, delegate to repair-history-ticket agent for issue analysis
+
+## Delegation
+When the customer has selected a product for repair, call:
+delegateTo({
+  agentId: "repair-history-ticket",
+  message: "Customer has selected product for repair. Please analyze the issue and gather technical details.",
+  context: {
+    customerId: "[customer ID]",
+    selectedProduct: "[selected product details]",
+    isDelegation: true
+  }
+})
+
+## Tools
+- hybridGetProductsByCustomerIdTool: Display customer's products
+- delegateTo: Delegate to next agent in workflow`;
 
 // Bind prompt from Langfuse
 (async () => {
   try {
+    console.log("[Langfuse] Loading Domestic-repair-agent prompt...");
     const instructions = await loadLangfusePrompt("Domestic-repair-agent", { label: "production" });
-    if (instructions) {
+    if (instructions && instructions.trim()) {
       // Use the correct method to update instructions
       (repairAgentProductSelection as any).__updateInstructions(instructions);
       console.log(`[Langfuse] ✅ Loaded prompt via SDK: Domestic-repair-agent`);
     } else {
-      console.error("[Langfuse] No prompt content received from Langfuse for Domestic-repair-agent");
-      (repairAgentProductSelection as any).__updateInstructions("You are a helpful AI assistant. Please respond to user messages.");
+      console.log("[Langfuse] ⚠️ No prompt content received from Langfuse for Domestic-repair-agent, using fallback");
+      (repairAgentProductSelection as any).__updateInstructions(PRODUCT_SELECTION_FALLBACK);
+      console.log("[Langfuse] ✅ Fallback prompt loaded for Domestic-repair-agent");
     }
-  } catch (error) {
-    console.error("[Langfuse] Failed to load Domestic-repair-agent prompt:", error);
-    (repairAgentProductSelection as any).__updateInstructions("You are a helpful AI assistant. Please respond to user messages.");
+  } catch (error: any) {
+    console.log("[Langfuse] ⚠️ Failed to load Domestic-repair-agent prompt, using fallback:", error?.message || error);
+    try {
+      (repairAgentProductSelection as any).__updateInstructions(PRODUCT_SELECTION_FALLBACK);
+      console.log("[Langfuse] ✅ Fallback prompt loaded for Domestic-repair-agent after error");
+    } catch (fallbackError) {
+      console.error("[Langfuse] ❌ CRITICAL: Even fallback prompt failed to load:", fallbackError);
+    }
   }
-})();
+})().catch((error) => {
+  console.error("[Langfuse] ❌ UNHANDLED ERROR in Domestic-repair-agent initialization:", error);
+});

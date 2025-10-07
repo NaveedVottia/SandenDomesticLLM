@@ -4,6 +4,7 @@ export class LangfuseIntegration {
         this.langfuse = null;
         this.langfuseTracing = null;
         this.enabled = false;
+        this.activeTraces = new Map(); // Store active trace objects by traceId
         this.tryInitFromEnv();
     }
     tryInitFromEnv() {
@@ -169,10 +170,12 @@ export class LangfuseIntegration {
                 console.log(`[Langfuse] Fallback trace started: ${fallback}`);
                 return fallback;
             }
-            const trace = await this.langfuseTracing.trace({
+            const trace = this.langfuseTracing.trace({
                 name,
                 metadata,
             });
+            // Store the trace object for creating nested observations
+            this.activeTraces.set(trace.id, trace);
             console.log(`[Langfuse] Trace started: ${trace.id} for ${name}`);
             return trace.id;
         }
@@ -191,14 +194,29 @@ export class LangfuseIntegration {
                 console.log(`[Langfuse] Tool execution (fallback): ${toolName}`, { input, output, metadata });
                 return;
             }
-            // Use proper Langfuse tracing
-            await this.langfuseTracing.trace({
-                name: `tool:${toolName}`,
-                input,
-                output,
-                metadata: { traceId, ...metadata },
-            });
-            console.log(`[Langfuse] Tool execution logged: ${toolName}`);
+
+            // Check if we have an active trace object for creating nested observations
+            const activeTrace = this.activeTraces.get(traceId);
+            if (activeTrace) {
+                // Create a span within the active trace for nested observation
+                await activeTrace.span({
+                    name: `tool:${toolName}`,
+                    input,
+                    output,
+                    metadata,
+                });
+                console.log(`[Langfuse] Tool execution logged as span in trace ${traceId}: ${toolName}`);
+            } else {
+                // Fallback: create a separate trace (should not happen in normal operation)
+                console.warn(`[Langfuse] No active trace found for ${traceId}, creating separate trace for tool: ${toolName}`);
+                await this.langfuseTracing.trace({
+                    name: `tool:${toolName}`,
+                    input,
+                    output,
+                    metadata: { parentTraceId: traceId, ...metadata },
+                });
+                console.log(`[Langfuse] Tool execution logged as separate trace: ${toolName}`);
+            }
         }
         catch (error) {
             console.error(`[Langfuse] Error logging tool execution:`, error);
