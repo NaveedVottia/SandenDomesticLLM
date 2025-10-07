@@ -310,7 +310,7 @@ export const repairSchedulingAgent = new Agent({
   model: bedrock("anthropic.claude-3-5-sonnet-20240620-v1:0"),
 
   tools: {
-    ...schedulingTools, // Includes confirmAndLogRepair, autoConfirmRepair, googleSheetsCreateRow, googleCalendarAddEvent
+    ...schedulingTools, // Includes confirmAndLogRepair, autoConfirmRepair, googleSheetsCreateRow, googleCalendarAddEvent, hybridCreateLogEntry
     ...customerTools, // For customer lookups
     ...commonTools,
     delegateTo: orchestratorTools.delegateTo,

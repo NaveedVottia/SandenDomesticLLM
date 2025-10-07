@@ -327,38 +327,22 @@ export const confirmAndLogRepair = createTool({
     try {
       // Step 1: Log to Google Sheets LOGS worksheet
       try {
-        const logResult = await googleSheetsCreateRow.execute({
-          context: {
-            worksheet: "LOGS",
-            "Timestamp": new Date().toISOString(),
-            "Repair ID": `REP-${Date.now()}`,
-            "Status": "SCHEDULED",
-            "Customer ID": customerId,
-            "Product ID": "",
-            "担当者 (Handler)": "AI",
-            "Issue": issue,
-            "Source": "repair-scheduling",
-            "Raw": JSON.stringify({
-              customerId,
-              storeName,
-              email,
-              phone,
-              location,
-              appointment,
-              issue,
-              contactName,
-              contactPhone,
-              machineLabel
-            }),
-            // Additional LOGS sheet columns
-            "Name": contactName,
-            "phone": contactPhone,
-            "date": appointment.display,
-            "machine": machineLabel,
-            "会社名": storeName,
-            "メールアドレス": email,
-            "顧客ID": customerId
-          }
+        const logResult = await zapierMcp.callTool("google_sheets_create_spreadsheet_row_at_top", {
+          instructions: `Log repair scheduling for ${storeName}`,
+          "COL__DOLLAR__S": contactName,  // Name
+          "COL__DOLLAR__T": contactPhone,  // phone
+          "COL__DOLLAR__U": appointment.display,  // date
+          "COL__DOLLAR__V": machineLabel,  // machine
+          "COL__DOLLAR__B": storeName,  // 会社名
+          "COL__DOLLAR__C": email,  // メールアドレス
+          "COL__DOLLAR__A": customerId,  // 顧客ID
+          "COL__DOLLAR__M": issue,  // 問題内容
+          "COL__DOLLAR__N": "SCHEDULED",  // ステータス
+          "COL__DOLLAR__O": "要",  // 訪問要否
+          "COL__DOLLAR__P": "中",  // 優先度
+          "COL__DOLLAR__Q": "AI",  // 対応者
+          "COL__DOLLAR__L": appointment.dateTimeISO,  // 日時
+          "COL__DOLLAR__K": `REP-${Date.now()}`,  // Repair ID
         });
         logId = `LOG-${Date.now()}`;
         console.log("✅ Repair logged to Google Sheets:", logId);
@@ -369,14 +353,9 @@ export const confirmAndLogRepair = createTool({
 
       // Step 2: Add to Google Calendar
       try {
-        const calendarResult = await googleCalendarAddEvent.execute({
-          context: {
-            title: `Repair Visit: ${storeName}`,
-            description: `Repair scheduled for ${machineLabel}\nIssue: ${issue}\nContact: ${contactName} (${contactPhone})\nCustomer: ${customerId}`,
-            startDateTime: appointment.dateTimeISO,
-            duration: 120, // 2 hours default
-            location: location
-          }
+        const calendarResult = await zapierMcp.callTool("google_calendar_quick_add_event", {
+          instructions: `Schedule repair appointment for ${storeName}`,
+          text: `Repair Visit: ${storeName} - ${machineLabel} repair scheduled for ${appointment.display}. Issue: ${issue}. Contact: ${contactName} (${contactPhone}). Customer ID: ${customerId}. Location: ${location}`,
         });
         calendarEventId = `CAL-${Date.now()}`;
         console.log("✅ Repair added to Google Calendar:", calendarEventId);
@@ -467,6 +446,61 @@ export const autoConfirmRepair = createTool({
   },
 });
 
+export const hybridCreateLogEntry = createTool({
+  id: "hybridCreateLogEntry",
+  description: "Create a log entry in the LOGS worksheet for repair scheduling",
+  inputSchema: z.object({
+    name: z.string().describe("Contact person's name"),
+    phone: z.string().describe("Contact person's phone number"),
+    date: z.string().describe("Preferred date and time"),
+    machine: z.string().describe("Target machine information"),
+    companyName: z.string().describe("Company/store name"),
+    email: z.string().describe("Customer email address"),
+    customerId: z.string().describe("Customer ID"),
+    issue: z.string().optional().describe("Issue description"),
+    status: z.string().optional().describe("Booking status"),
+  }),
+  outputSchema: z.object({
+    success: z.boolean(),
+    data: z.any(),
+    message: z.string(),
+  }),
+  execute: async ({ context }: { context: any }) => {
+    try {
+      const result = await zapierMcp.callTool("google_sheets_create_spreadsheet_row_at_top", {
+        instructions: `Create repair scheduling log entry for ${context.companyName}`,
+        "COL__DOLLAR__S": context.name,  // Name
+        "COL__DOLLAR__T": context.phone,  // phone
+        "COL__DOLLAR__U": context.date,  // date
+        "COL__DOLLAR__V": context.machine,  // machine
+        "COL__DOLLAR__B": context.companyName,  // 会社名
+        "COL__DOLLAR__C": context.email,  // メールアドレス
+        "COL__DOLLAR__A": context.customerId,  // 顧客ID
+        "COL__DOLLAR__M": context.issue || "",  // 問題内容
+        "COL__DOLLAR__N": context.status || "SCHEDULED",  // ステータス
+        "COL__DOLLAR__O": "要",  // 訪問要否
+        "COL__DOLLAR__P": "中",  // 優先度
+        "COL__DOLLAR__Q": "AI",  // 対応者
+      });
+
+      console.log(`✅ [LOGS] Created repair scheduling log entry:`, JSON.stringify(result, null, 2));
+
+      return {
+        success: true,
+        data: result,
+        message: `Repair scheduling logged successfully for ${context.name}`,
+      };
+    } catch (error: any) {
+      console.error(`❌ [LOGS] Error creating repair scheduling log:`, error);
+      return {
+        success: false,
+        data: null,
+        message: `Failed to create repair scheduling log: ${error.message}`,
+      };
+    }
+  },
+});
+
 export const schedulingTools = {
   createSchedulingEntry,
   googleSheetsCreateRow,
@@ -474,4 +508,5 @@ export const schedulingTools = {
   googleCalendarAddEvent,
   confirmAndLogRepair,
   autoConfirmRepair,
+  hybridCreateLogEntry,
 };

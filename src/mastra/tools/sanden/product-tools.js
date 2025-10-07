@@ -50,9 +50,10 @@ export const getProductsByCustomerIdTool = createTool({
         const { customerId, sessionId } = context;
         try {
             const result = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+                spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is", // Same spreadsheet as repair history
                 instructions: `Get all products for customer ID: ${customerId}`,
-                worksheet: "Products",
-                lookup_key: "COL$B",
+                worksheet: "products",
+                lookup_key: "顧客ID",
                 lookup_value: customerId,
                 row_count: "50"
             });
@@ -108,8 +109,9 @@ export const hybridGetProductsByCustomerIdTool = createTool({
         try {
             console.log(`🔍 [DEBUG] Getting products for customer ID: ${customerId}`);
             const result = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+                spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is", // Same spreadsheet as repair history
                 instructions: `Get all products for customer ID: ${customerId}`,
-                worksheet: "Products",
+                worksheet: "products",
                 lookup_key: "顧客ID",
                 lookup_value: customerId,
                 row_count: "50"
@@ -365,8 +367,9 @@ export const updateProductTool = createTool({
 async function searchProducts(sessionId, query, category) {
     try {
         const results = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+            spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is", // Same spreadsheet as repair history
             instructions: "製品検索 (partial match app-side)",
-            worksheet: "Products",
+            worksheet: "products",
             lookup_key: "製品カテゴリ",
             lookup_value: category || "",
         });

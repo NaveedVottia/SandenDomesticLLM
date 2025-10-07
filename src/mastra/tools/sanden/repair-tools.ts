@@ -1,6 +1,6 @@
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
-import { zapierMcp } from "../../../integrations/zapier-mcp";
+import { zapierMcp } from "../../../integrations/zapier-mcp.js";
 import { auroraDSQL } from "../../../integrations/aurora-dsql";
 import { sharedMemory } from "../../agents/sanden/customer-identification.js";
 import { extractCustomerId, validateCustomerId, createToolContext } from "../../utils/customer-context.js";
@@ -244,6 +244,7 @@ export const directRepairHistory = createTool({
     success: z.boolean(),
     data: z.array(z.any()),
     message: z.string(),
+    formattedHistory: z.string(),
   }),
   execute: async ({ context, writer }: { context: any; writer?: any }) => {
     const { customerId, sessionId } = context;
@@ -302,7 +303,7 @@ export const directRepairHistory = createTool({
       if (items.length > 0) {
         formattedHistory = `**${customerId}の修理履歴 (${items.length}件)**\n\n`;
         items.forEach((it: any, idx: number) => {
-          formattedHistory += `**修理ID: ${it.repairId}**\n`;
+          formattedHistory += `修理ID: ${it.repairId}\n`;
           formattedHistory += `日時: ${it.date}\n`;
           formattedHistory += `問題: ${it.issue}\n`;
           formattedHistory += `状態: ${it.status}\n`;
@@ -314,10 +315,8 @@ export const directRepairHistory = createTool({
         formattedHistory = `このお客様の修理履歴は見つかりませんでした。`;
       }
 
-      // Deterministic formatted output to prevent hallucination
-      if (writer && items.length) {
-        try { writer.write(formattedHistory); } catch {}
-      }
+      // Don't stream directly - let the agent handle the response
+      // The agent will use the formattedHistory in its final response
 
       return {
         success: true,

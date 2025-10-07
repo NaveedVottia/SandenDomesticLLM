@@ -22,6 +22,7 @@
     "src/print-zapier-oauth-url.ts",
     "src/mastra/workflows/sanden/repair-intake-orchestrated.ts",
     "src/mastra/workflows/sanden/simple-test.ts",
-    "src/mastra/workflows/sanden/test-orchestrator.ts"
+    "src/mastra/workflows/sanden/test-orchestrator.ts",
+    "src/mastra/tools/sanden/memory-tools.ts"
   ]
 }

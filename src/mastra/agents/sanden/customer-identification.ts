@@ -6,6 +6,7 @@ import { auroraCustomerTools } from "../../tools/sanden/aurora-tools.js";
 import { commonTools } from "../../tools/sanden/common-tools.js";
 import { orchestratorTools } from "../../tools/sanden/orchestrator-tools.js";
 import { repairTools } from "../../tools/sanden/repair-tools.js";
+import { productTools } from "../../tools/sanden/product-tools.js";
 import { Langfuse } from "langfuse";
 import { extractCustomerId, createToolContext } from "../../utils/customer-context.js";
 import { z } from "zod";
@@ -121,6 +122,22 @@ const searchFAQDatabaseTool = {
   }
 };
 
+// Enhanced hybridGetProductsByCustomerIdTool
+const hybridGetProductsByCustomerIdTool = {
+  ...productTools.hybridGetProductsByCustomerIdTool,
+  execute: async (args: any) => {
+    try {
+      console.log("📦 [ENHANCED] Executing hybridGetProductsByCustomerIdTool with args:", JSON.stringify(args, null, 2));
+      const result = await productTools.hybridGetProductsByCustomerIdTool.execute(args);
+      console.log("✅ [ENHANCED] hybridGetProductsByCustomerIdTool result:", JSON.stringify(result, null, 2));
+      return result;
+    } catch (error) {
+      console.error("❌ [ENHANCED] hybridGetProductsByCustomerIdTool failed:", error);
+      return { success: false, data: [], message: "Failed to get products" };
+    }
+  }
+};
+
 // Hardcoded instructions for customer identification agent
 const agentInstructions = `# Customer Identification Agent, Integrated Specification
 
@@ -197,7 +214,7 @@ Example, correct display:
 5. Explicit commands - DIRECT EXECUTION (NO MENU)
    **CRITICAL**: When users explicitly ask for repair history, products, or scheduling, execute the tools directly without showing menus:
    - "repair history", "show repair history", "repair history please", "履歴を見せて", "Check repair history" → IMMEDIATELY execute directRepairHistory tool and display results
-   - "products", "show products", "product information", "製品情報", "Check products" → IMMEDIATELY execute delegateTo repair-agent and display results
+   - "show products", "show me products", "product information", "製品情報", "Check products", "products please", "my products", "製品を見せて" → IMMEDIATELY execute hybridGetProductsByCustomerIdTool and display results
    - "schedule repair", "book repair", "repair appointment", "修理予約", "Schedule repair" → IMMEDIATELY execute delegateTo repair-scheduling
    - "faq", "questions", "help", "よくある質問" → Execute searchFAQDatabase directly
    - "form", "online form", "request form", "オンラインフォーム" → Guide to online form
@@ -244,17 +261,23 @@ Example, correct display:
 
 ## Displaying Retrieved Repair History - CRITICAL FORMATTING
 
-1. When user asks for repair history, IMMEDIATELY execute directRepairHistory tool with the customer ID from memory.
-2. **CRITICAL**: The directRepairHistory tool returns a formattedHistory field containing properly formatted text.
-3. **MANDATORY**: Display the tool's message field which contains the complete formatted repair history.
-4. **CRITICAL**: Do NOT reformat or modify the tool's formatted output - display it exactly as returned.
-5. **MANDATORY**: Show ALL repair records found in the formatted text.
-6. **CRITICAL**: Always display the complete repair history data - never just acknowledge the tool call.
+1. When user asks for repair history, show a brief loading message first: "修理履歴を確認いたします。少々お待ちください..." (Checking repair history. Please wait a moment...)
+2. Then IMMEDIATELY execute directRepairHistory tool with the customer ID from memory.
+3. **CRITICAL**: The directRepairHistory tool returns a formattedHistory field containing properly formatted text.
+4. **MANDATORY**: Display the tool's message field which contains the complete formatted repair history.
+5. **CRITICAL**: Do NOT reformat or modify the tool's formatted output - display it exactly as returned.
+6. **MANDATORY**: Show ALL repair records found in the formatted text.
+7. **CRITICAL**: Always display the complete repair history data - never just acknowledge the tool call.
 
 **TOOL RESPONSE USAGE**:
 - Use tool.message or tool.formattedHistory for the complete formatted display
 - The tool automatically formats JSON data into readable Japanese text
-- Display the formatted text directly in your response to the user
+- **CRITICAL**: After tool execution completes, you MUST generate a response that includes the tool results
+- **MANDATORY**: Your response should directly show the formatted repair history to the user
+- **NEVER END** after tool execution without showing the results to the user
+- **STREAMING REQUIREMENT**: After tool execution, continue with text-delta responses that display the repair history
+- **FORMATTING PRESERVATION**: Do NOT remove or modify any line breaks (\n) in the tool output. Display EXACTLY as formatted by the tool.
+- **REPAIR HISTORY DISPLAY**: When showing repair history, display each repair record with fields on separate lines like: "修理ID: REP134\n日時: 2025-09-04 11:20\n問題: ボイラー加熱ができない\n..." - preserve ALL line breaks
 
 ## Immediate Delegation for Repair Scheduling (Critical)
 
@@ -329,6 +352,23 @@ Handed over to the specialized repair-scheduling agent. We will confirm the sche
 4. searchFAQDatabase is used for partial match searches of the FAQ.
 5. **CRITICAL**: When you call any tool that returns data (like directRepairHistory, searchFAQDatabase, etc.), you MUST include the complete results in your response to the user. Never just acknowledge the tool call - always show the actual data retrieved.
 
+## RESPONSE GENERATION AFTER TOOL EXECUTION
+
+**MANDATORY PROTOCOL**:
+1. When you execute directRepairHistory tool, WAIT for the tool results
+2. After tool execution completes, IMMEDIATELY generate a response that includes the repair history
+3. Your response MUST contain the formatted repair history text from the tool
+4. Do NOT stop responding after tool execution - continue to provide the complete answer to the user
+5. The user should see the actual repair history data, not just a confirmation that the tool ran
+
+**CRITICAL STREAMING BEHAVIOR**:
+- In streaming mode, after tool execution, you MUST continue generating text-delta responses
+- Never end the stream after tool-output-available
+- Always provide the final answer to the user in text form
+- Tool results should be incorporated into your natural language response
+- After receiving tool results, generate a complete response that includes the repair history data
+- Do not just acknowledge tool execution - show the actual repair history to the user
+
 `;
 
 console.log("✅ Using hardcoded customer-identification prompt");
@@ -350,6 +390,7 @@ export const routingAgentCustomerIdentification = new Agent({
     lookupCustomerFromDatabase: enhancedLookupCustomerFromDatabase,
     directRepairHistory: directRepairHistoryTool,
     searchFAQDatabase: searchFAQDatabaseTool,
+    hybridGetProductsByCustomerIdTool: hybridGetProductsByCustomerIdTool,
   },
 
   memory: sharedMemory, // Use shared memory

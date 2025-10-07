@@ -1,4 +1,4 @@
-import express, { Request, Response } from "express";
+import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import path from "path";
@@ -89,13 +89,22 @@ app.use((req, res, next) => {
   next();
 });
 
-// Set server timeout to 40 seconds for Zapier calls
+// Set server timeout to 120 seconds for streaming requests
 app.use((req, res, next) => {
-  // Set timeout to 40 seconds for all requests
-  req.setTimeout(40000);
-  res.setTimeout(40000);
+  // Set timeout to 120 seconds for streaming and agent requests
+  req.setTimeout(120000);
+  res.setTimeout(120000);
   next();
 });
+
+// Helper function to get allowed origins from environment
+function getAllowedOrigins(): string[] {
+  const corsOrigin = process.env.CORS_ORIGIN;
+  if (!corsOrigin || corsOrigin === '*') {
+    return ['*'];
+  }
+  return corsOrigin.split(',').map(origin => origin.trim());
+}
 
 // Middleware
 app.use(cors({
@@ -103,13 +112,8 @@ app.use(cors({
     // Allow requests with no origin (like mobile apps or curl requests)
     if (!origin) return callback(null, true);
 
-    const allowedOrigins = [
-      'https://demo.dev-maestra.vottia.me',
-      'https://mastra.demo.dev-maestra.vottia.me',
-      'https://dz5upvjnk4ew0.cloudfront.net'
-    ];
-
-    if (allowedOrigins.indexOf(origin) !== -1 || process.env.CORS_ORIGIN === '*') {
+    const allowedOrigins = getAllowedOrigins();
+    if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
 
@@ -120,6 +124,27 @@ app.use(cors({
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
+// Handle OPTIONS requests for CORS preflight
+app.use('/api', (req: Request, res: Response, next) => {
+  if (req.method === 'OPTIONS') {
+    const origin = req.headers.origin;
+    const allowedOrigins = getAllowedOrigins();
+
+    if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin || '*');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+      res.status(200).end();
+      return;
+    } else {
+      res.status(403).json({ error: 'Not allowed by CORS' });
+      return;
+    }
+  }
+  next();
+});
+
 // Reverse Proxy for Production/Development Routing
 app.use('/api', (req: Request, res: Response, next) => {
   const referer = req.headers.referer || '';
@@ -128,6 +153,12 @@ app.use('/api', (req: Request, res: Response, next) => {
   console.log(`🔀 Reverse proxy check: ${req.method} ${req.path}`);
   console.log(`   Referer: ${referer}`);
   console.log(`   User-Agent: ${userAgent}`);
+
+  // Skip special handling for test/stream endpoint to avoid CORS issues
+  if (req.path === '/api/test/stream') {
+    console.log(`🔀 Skipping reverse proxy for /api/test/stream - let it go to regular handler`);
+    return next();
+  }
 
   // For now, route ALL /api/* requests to development backend
   // This ensures the backend works even if CloudFront routing is not configured
@@ -890,13 +921,14 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
         const customerIdToUse = toolContext.customerId || "CUST007";
         console.log(`🔧 [DIRECT] Using customer ID: ${customerIdToUse}`);
 
-        const productResult = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
-          spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is",
-          worksheet: "Products",
-          lookup_key: "顧客ID",
-          lookup_value: customerIdToUse,
-          row_count: "10"
-        });
+      const productResult = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+        spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is",
+        instructions: `Get all products for customer ID: ${customerIdToUse}`,
+        worksheet: "products",
+        lookup_key: "顧客ID",
+        lookup_value: customerIdToUse,
+        row_count: "50"
+      });
 
         let products = [];
         if (productResult && productResult.rows) {
@@ -1110,42 +1142,44 @@ app.post("/api/agents/repair-workflow-orchestrator/stream", async (req: Request,
       },
     });
 
-    // Get the UI message stream response (SDKv5 compatible)
-    const uiResponse = stream.toUIMessageStreamResponse();
+    // Use direct streaming in AI SDK v5 format for better performance
+    console.log(`🔄 [AI SDK v5] Streaming directly in AI SDK v5 format`);
 
-    // For Express compatibility, we need to manually handle the Response object
-    if (uiResponse.body) {
-      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+    // Set streaming headers for AI SDK v5 format
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
 
-      const reader = uiResponse.body.getReader();
-      const pump = async () => {
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-              res.end();
-              break;
-            }
-            res.write(value);
-          }
-        } catch (error) {
-          console.error('❌ Stream pump error:', error);
-          res.end();
+    // Generate message ID
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
+
+    let totalLength = 0;
+    try {
+      // Stream text chunks directly in AI SDK v5 format
+      for await (const chunk of stream.textStream) {
+        if (typeof chunk === 'string' && chunk.length > 0) {
+          // Send the entire chunk as one piece (AI SDK v5 format)
+          const escaped = chunk.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+          res.write(`0:"${escaped}"\n`);
+          totalLength += chunk.length;
         }
-      };
-
-      pump();
-    } else {
-      try {
-        const text = await uiResponse.text();
-        res.send(text);
-      } catch (error) {
-        console.error('❌ UI Response handling error:', error);
-        res.status(500).json({ error: 'Streaming failed' });
       }
+
+      // Send finish metadata
+      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}}}\n`);
+
+      console.log(`✅ [AI SDK v5] Streaming complete, total characters: ${totalLength}`);
+      res.end();
+
+    } catch (streamError) {
+      console.error(`❌ [AI SDK v5] Streaming error:`, streamError);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
     }
     
   } catch (error: unknown) {
@@ -1199,42 +1233,44 @@ app.post("/api/agents/orchestrator/stream", async (req: Request, res: Response) 
       },
     });
 
-    // Get the UI message stream response (SDKv5 compatible)
-    const uiResponse = stream.toUIMessageStreamResponse();
+    // Use direct streaming in AI SDK v5 format for better performance
+    console.log(`🔄 [AI SDK v5] Streaming directly in AI SDK v5 format`);
 
-    // For Express compatibility, we need to manually handle the Response object
-    if (uiResponse.body) {
-      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+    // Set streaming headers for AI SDK v5 format
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
 
-      const reader = uiResponse.body.getReader();
-      const pump = async () => {
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-              res.end();
-              break;
-            }
-            res.write(value);
-          }
-        } catch (error) {
-          console.error('❌ Stream pump error:', error);
-          res.end();
+    // Generate message ID
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
+
+    let totalLength = 0;
+    try {
+      // Stream text chunks directly in AI SDK v5 format
+      for await (const chunk of stream.textStream) {
+        if (typeof chunk === 'string' && chunk.length > 0) {
+          // Send the entire chunk as one piece (AI SDK v5 format)
+          const escaped = chunk.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+          res.write(`0:"${escaped}"\n`);
+          totalLength += chunk.length;
         }
-      };
-
-      pump();
-    } else {
-      try {
-        const text = await uiResponse.text();
-        res.send(text);
-      } catch (error) {
-        console.error('❌ UI Response handling error:', error);
-        res.status(500).json({ error: 'Streaming failed' });
       }
+
+      // Send finish metadata
+      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}}}\n`);
+
+      console.log(`✅ [AI SDK v5] Streaming complete, total characters: ${totalLength}`);
+      res.end();
+
+    } catch (streamError) {
+      console.error(`❌ [AI SDK v5] Streaming error:`, streamError);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
     }
     
   } catch (error: unknown) {
@@ -1270,82 +1306,13 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
       }
     }
 
-    // Check for direct implementation first
+    // Check for direct implementation first - FORCE PRODUCT LOOKUP
     let directResponse = null;
 
     console.log(`🔧 [REPAIR-AGENT] Starting endpoint, sessionId: ${sessionId}, customerId: ${session.customerId}`);
-    if (session.customerId) {
-      console.log(`🔧 [DIRECT] Session has customerId: ${session.customerId}, checking for direct product lookup`);
-      try {
-        // For testing, use customer ID from session
-        const customerIdToUse = session.customerId || "CUST007";
-        console.log(`🔧 [DIRECT] Using customer ID: ${customerIdToUse} for product lookup`);
 
-        const productResult = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
-          spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is",
-          worksheet: "Products",
-          lookup_key: "顧客ID",
-          lookup_value: customerIdToUse,
-          row_count: "10"
-        });
-
-        let products = [];
-        if (productResult && productResult.rows) {
-          products = productResult.rows.map((row: any) => ({
-            productId: row["COL$A"] || row["製品ID"],
-            customerId: row["COL$B"] || row["顧客ID"],
-            productCategory: row["COL$C"] || row["製品カテゴリ"],
-            model: row["COL$D"] || row["型式"],
-            serialNumber: row["COL$E"] || row["シリアル番号"],
-            warrantyStatus: row["COL$F"] || row["保証状況"]
-          }));
-        }
-
-        if (products.length > 0) {
-          directResponse = `お客様の登録製品が見つかりました：\n\n${products.map((p: any) =>
-            `• ${p.productCategory} - ${p.model} (シリアル: ${p.serialNumber}, 保証: ${p.warrantyStatus})`
-          ).join('\n')}\n\n修理が必要な製品をお知らせください。`;
-        } else {
-          directResponse = "登録されている製品が見つかりませんでした。";
-        }
-
-        console.log(`✅ [DIRECT] Product lookup successful for customer: ${customerIdToUse}`);
-
-      } catch (error) {
-        console.error(`❌ [DIRECT] Product lookup failed:`, error);
-        directResponse = "製品情報の取得中にエラーが発生しました。";
-      }
-    }
-
-    if (directResponse) {
-      // Return direct response in AI SDK v5 streaming format
-      console.log(`✅ [DIRECT] Returning direct response for repair-agent in AI SDK v5 format`);
-
-      // Set streaming headers
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
-
-      // Generate message ID
-      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-
-      // Send message start
-      res.write(`f:{"messageId":"${messageId}"}\n`);
-
-      // Send text content character by character (AI SDK v5 format)
-      for (const char of directResponse) {
-        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
-        res.write(`0:"${escaped}"\n`);
-      }
-
-      // Send finish metadata
-      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}},"isContinued":false}\n`);
-      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}}}\n`);
-
-      res.end();
-      return;
-    }
+    // Let the agent handle product lookup using the proper tools
+    console.log(`🤖 [AGENT] Delegating to repair-agent to handle product lookup`);
 
     const agent = await getAgentById("repair-agent");
 
@@ -1365,16 +1332,30 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
       },
     });
 
-    // Get the UI message stream response (SDKv5 compatible)
+    // Use toUIMessageStreamResponse() for proper AI SDK v5 format
+    console.log(`🔄 [AI SDK v5] Using toUIMessageStreamResponse for proper streaming format`);
+
     const uiResponse = stream.toUIMessageStreamResponse();
 
-    // For Express compatibility, we need to manually handle the Response object
+    // Extract the readable stream from the Response
     if (uiResponse.body) {
-      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+      // Set appropriate headers from the Response object
+      uiResponse.headers.forEach((value: string, key: string) => {
+        res.setHeader(key, value);
+      });
 
+      // Override/add CORS headers to ensure they're set
+      const origin = req.headers.origin;
+      const allowedOrigins = getAllowedOrigins();
+
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin || '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+      }
+
+      // Pipe the response body to Express response
       const reader = uiResponse.body.getReader();
       const pump = async () => {
         try {
@@ -1394,6 +1375,7 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
 
       pump();
     } else {
+      // Fallback: try to get the response as text
       try {
         const text = await uiResponse.text();
         res.send(text);
@@ -1402,7 +1384,7 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
         res.status(500).json({ error: 'Streaming failed' });
       }
     }
-    
+
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-agent/stream error:", error);
     const message = error instanceof Error ? error.message : "Internal server error";
@@ -1533,16 +1515,30 @@ app.post("/api/agents/repair-history-ticket/stream", async (req: Request, res: R
       },
     });
 
-    // Get the UI message stream response (SDKv5 compatible)
+    // Use toUIMessageStreamResponse() for proper AI SDK v5 format
+    console.log(`🔄 [AI SDK v5] Using toUIMessageStreamResponse for proper streaming format`);
+
     const uiResponse = stream.toUIMessageStreamResponse();
 
-    // For Express compatibility, we need to manually handle the Response object
+    // Extract the readable stream from the Response
     if (uiResponse.body) {
-      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+      // Set appropriate headers from the Response object
+      uiResponse.headers.forEach((value: string, key: string) => {
+        res.setHeader(key, value);
+      });
 
+      // Override/add CORS headers to ensure they're set
+      const origin = req.headers.origin;
+      const allowedOrigins = getAllowedOrigins();
+
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin || '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+      }
+
+      // Pipe the response body to Express response
       const reader = uiResponse.body.getReader();
       const pump = async () => {
         try {
@@ -1562,6 +1558,7 @@ app.post("/api/agents/repair-history-ticket/stream", async (req: Request, res: R
 
       pump();
     } else {
+      // Fallback: try to get the response as text
       try {
         const text = await uiResponse.text();
         res.send(text);
@@ -1570,7 +1567,7 @@ app.post("/api/agents/repair-history-ticket/stream", async (req: Request, res: R
         res.status(500).json({ error: 'Streaming failed' });
       }
     }
-    
+
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-history-ticket/stream error:", error);
     const message = error instanceof Error ? error.message : "Internal server error";
@@ -1603,53 +1600,7 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
       }
     }
 
-    // Check for direct implementation first
-    let directResponse = null;
-
     console.log(`🔧 [REPAIR-SCHEDULING] Starting endpoint, sessionId: ${sessionId}, customerId: ${session.customerId}`);
-
-    // For scheduling, we start the step-by-step collection process
-    if (messages.length > 0 && messages[0].content) {
-      const userInput = messages[0].content;
-
-      // If this is a delegation or scheduling request, start step 1
-      if (userInput.includes("schedule") || userInput.includes("repair") || userInput.includes("appointment") ||
-          userInput.includes("予約") || userInput.includes("修理")) {
-
-        directResponse = `ありがとうございます。訪問修理の予約を承ります。修理当日にご対応いただける方のお名前を教えてください。`;
-        console.log(`✅ [DIRECT] Starting repair scheduling step-by-step process`);
-      }
-    }
-
-    if (directResponse) {
-      // Return direct response in AI SDK v5 streaming format
-      console.log(`✅ [DIRECT] Returning direct response for repair-scheduling in AI SDK v5 format`);
-
-      // Set streaming headers
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
-
-      // Generate message ID
-      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-
-      // Send message start
-      res.write(`f:{"messageId":"${messageId}"}\n`);
-
-      // Send text content character by character (AI SDK v5 format)
-      for (const char of directResponse) {
-        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
-        res.write(`0:"${escaped}"\n`);
-      }
-
-      // Send finish metadata
-      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}},"isContinued":false}\n`);
-      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${directResponse.length}}}\n`);
-
-      res.end();
-      return;
-    }
 
     const agent = await getAgentById("repair-scheduling");
 
@@ -1669,16 +1620,30 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
       },
     });
 
-    // Get the UI message stream response (SDKv5 compatible)
+    // Use toUIMessageStreamResponse() for proper AI SDK v5 format
+    console.log(`🔄 [AI SDK v5] Using toUIMessageStreamResponse for proper streaming format`);
+
     const uiResponse = stream.toUIMessageStreamResponse();
 
-    // For Express compatibility, we need to manually handle the Response object
+    // Extract the readable stream from the Response
     if (uiResponse.body) {
-      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+      // Set appropriate headers from the Response object
+      uiResponse.headers.forEach((value: string, key: string) => {
+        res.setHeader(key, value);
+      });
 
+      // Override/add CORS headers to ensure they're set
+      const origin = req.headers.origin;
+      const allowedOrigins = getAllowedOrigins();
+
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin || '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+      }
+
+      // Pipe the response body to Express response
       const reader = uiResponse.body.getReader();
       const pump = async () => {
         try {
@@ -1698,6 +1663,7 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
 
       pump();
     } else {
+      // Fallback: try to get the response as text
       try {
         const text = await uiResponse.text();
         res.send(text);
@@ -1706,7 +1672,7 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
         res.status(500).json({ error: 'Streaming failed' });
       }
     }
-    
+
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-scheduling/stream error:", error);
     const message = error instanceof Error ? error.message : "Internal server error";
@@ -1835,18 +1801,90 @@ async function handleTestStream(req: Request, res: Response) {
   }
 }
 
-// Middleware to log test stream requests
-app.use("/api/test/stream", (req: Request, res: Response, next) => {
-  console.log(`🎯🎯🎯 REQUEST TO /api/test/stream DETECTED 🎯🎯🎯`);
+// Handle OPTIONS requests for streaming endpoints BEFORE the middleware
+app.options(["/api/test/stream", "/test/stream"], (req: Request, res: Response) => {
+  console.log(`🎯🎯🎯 OPTIONS REQUEST TO ${req.path} 🎯🎯🎯`);
+  const origin = req.headers.origin;
+  const allowedOrigins = getAllowedOrigins();
+
+  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+    console.log(`✅ CORS OPTIONS ALLOWED for origin: ${origin}`);
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+    res.status(200).end();
+  } else {
+    console.log(`🚫 CORS OPTIONS BLOCKED: Origin "${origin}" not in allowed list`);
+    res.status(403).json({ error: 'Not allowed by CORS' });
+  }
+});
+
+// Middleware to handle CORS for test stream endpoints
+app.use(["/api/test/stream", "/test/stream"], (req: Request, res: Response, next) => {
+  console.log(`🎯🎯🎯 REQUEST TO ${req.path} DETECTED 🎯🎯🎯`);
   console.log(`   Method: ${req.method}`);
-  console.log(`   Headers:`, JSON.stringify(req.headers, null, 2));
+  console.log(`   Origin: ${req.headers.origin}`);
+
+  // Set CORS headers for actual requests
+  const origin = req.headers.origin;
+  const allowedOrigins = getAllowedOrigins();
+
+  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+    console.log(`✅ CORS ALLOWED for origin: ${origin}`);
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+  } else {
+    console.log(`⚠️ CORS NOT SET: Origin "${origin}" not in allowed list or no origin provided`);
+  }
+
   next();
 });
 
-// AI SDK v5 streaming endpoint - Direct compatibility with AI SDK v5 interfaces
+// Handle OPTIONS requests for all agent endpoints
+app.options("/api/agents/:agentId/stream", (req: Request, res: Response) => {
+  console.log(`🎯🎯🎯 AGENT OPTIONS REQUEST TO ${req.path} 🎯🎯🎯`);
+  const origin = req.headers.origin;
+  const allowedOrigins = getAllowedOrigins();
+
+  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+    console.log(`✅ CORS AGENT OPTIONS ALLOWED for origin: ${origin}`);
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+    res.status(200).end();
+  } else {
+    console.log(`🚫 CORS AGENT OPTIONS BLOCKED: Origin "${origin}" not in allowed list`);
+    res.status(403).json({ error: 'Not allowed by CORS' });
+  }
+});
+
+// Handle OPTIONS for sanden-dev endpoints
+app.options(["/sanden-dev/api/test/stream", "/sanden-dev/test/stream"], (req: Request, res: Response) => {
+  console.log(`🎯🎯🎯 SANDEN-DEV OPTIONS REQUEST TO ${req.path} 🎯🎯🎯`);
+  const origin = req.headers.origin;
+  const allowedOrigins = getAllowedOrigins();
+
+  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+    console.log(`✅ CORS SANDEN-DEV OPTIONS ALLOWED for origin: ${origin}`);
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+    res.status(200).end();
+  } else {
+    console.log(`🚫 CORS SANDEN-DEV OPTIONS BLOCKED: Origin "${origin}" not in allowed list`);
+    res.status(403).json({ error: 'Not allowed by CORS' });
+  }
+});
+
+// AI SDK v5 streaming endpoint - Direct handling for /api/test/stream
 app.get("/api/test/stream", async (req: Request, res: Response) => {
   try {
-    console.log(`🤖 [AI SDK v5] /api/test/stream called with toUIMessageStreamResponse()`);
+    console.log(`🤖 [AI SDK v5] GET /api/test/stream called`);
 
     // For GET requests, try to get messages from query parameters or use default
     let messages = [];
@@ -1869,12 +1907,13 @@ app.get("/api/test/stream", async (req: Request, res: Response) => {
       content: msg.content || msg.parts?.map((part: any) => part.text).join('') || ''
     }));
 
-    console.log(`🔍 Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
+    console.log(`🔍 GET Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
 
     // Get agent for customer identification
     const agent = await getAgentById("customer-identification");
     if (!agent) {
-      return res.status(500).json({ error: "Customer identification agent not found" });
+      console.error(`❌ Agent not found, sending error`);
+      return res.status(500).json({ error: 'Agent not found' });
     }
 
     const resolvedAgent = await agent;
@@ -1891,24 +1930,34 @@ app.get("/api/test/stream", async (req: Request, res: Response) => {
         },
       });
 
-      // Direct compatibility with AI SDK v5 interfaces - streamVNext format
-      console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+      // Use toUIMessageStreamResponse() for proper AI SDK v5 format
+      console.log(`🔄 [AI SDK v5] Using toUIMessageStreamResponse for proper streaming format`);
 
-      // Get the AI SDK v5 Response object
       const uiResponse = stream.toUIMessageStreamResponse();
 
-      // Apply Response headers to Express response
-      uiResponse.headers.forEach((value, key) => {
-        res.setHeader(key, value);
-      });
-
-      // Set status if available
-      if (uiResponse.status) {
-        res.status(uiResponse.status);
-      }
-
-      // Stream the Response body to Express response
+      // Extract the readable stream from the Response
       if (uiResponse.body) {
+        // Set appropriate headers from the Response object with explicit UTF-8
+        uiResponse.headers.forEach((value: string, key: string) => {
+          // Ensure UTF-8 charset for proper encoding
+          if (key.toLowerCase() === 'content-type' && !value.includes('charset')) {
+            value += '; charset=utf-8';
+          }
+          res.setHeader(key, value);
+        });
+
+        // Override/add CORS headers to ensure they're set
+        const origin = req.headers.origin;
+        const allowedOrigins = getAllowedOrigins();
+
+        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+          res.setHeader('Access-Control-Allow-Origin', origin || '*');
+          res.setHeader('Access-Control-Allow-Credentials', 'true');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+        }
+
+        // Pipe the response body to Express response
         const reader = uiResponse.body.getReader();
         const pump = async () => {
           try {
@@ -1925,10 +1974,19 @@ app.get("/api/test/stream", async (req: Request, res: Response) => {
             res.end();
           }
         };
+
         pump();
       } else {
-        res.end();
+        // Fallback: try to get the response as text
+        try {
+          const text = await uiResponse.text();
+          res.send(text);
+        } catch (error) {
+          console.error('❌ UI Response handling error:', error);
+          res.status(500).json({ error: 'Streaming failed' });
+        }
       }
+
     } catch (streamError) {
       console.error(`❌ [AI SDK v5] GET Stream error:`, streamError);
 
@@ -1938,6 +1996,17 @@ app.get("/api/test/stream", async (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
+
+      // Override/add CORS headers for error response too
+      const origin = req.headers.origin;
+      const allowedOrigins = getAllowedOrigins();
+
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin || '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+      }
 
       res.write(`f:{"messageId":"${messageId}"}\n`);
       res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
@@ -1952,7 +2021,313 @@ app.get("/api/test/stream", async (req: Request, res: Response) => {
   }
 });
 
-// Also support POST requests for compatibility
+// Main streaming endpoint - handles both direct calls and redirects from /api/test/stream
+app.get("/test/stream", async (req: Request, res: Response) => {
+  try {
+    console.log(`🤖 [AI SDK v5] GET /test/stream called`);
+
+    // For GET requests, try to get messages from query parameters or use default
+    let messages = [];
+    if (req.query.messages) {
+      try {
+        messages = JSON.parse(req.query.messages as string);
+      } catch (e) {
+        console.log(`⚠️ [GET] Could not parse messages from query param, using empty array`);
+      }
+    }
+    // Fallback to default message if no messages provided
+    if (!Array.isArray(messages) || messages.length === 0) {
+      messages = [{ role: "user", content: "こんにちは" }];
+      console.log(`📝 [GET] Using default message: ${JSON.stringify(messages)}`);
+    }
+    const sessionId = getSessionId(req);
+
+    // Start streaming immediately with acknowledgment
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    // Send initial message ID immediately
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
+    console.log(`🚀 [FAST START] GET streaming initiated immediately for session: ${sessionId}`);
+
+    // Send a quick acknowledgment chunk to show we're alive
+    res.write(`0:"Preparing response..."\n`);
+    console.log(`⚡ [QUICK ACK] GET sent immediate acknowledgment`);
+
+    const normalizedMessages = messages.map((msg: any) => ({
+      role: msg.role,
+      content: msg.content || msg.parts?.map((part: any) => part.text).join('') || ''
+    }));
+
+    console.log(`🔍 GET Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
+
+    // Get agent for customer identification
+    const agent = await getAgentById("customer-identification");
+    if (!agent) {
+      console.error(`❌ Agent not found, sending error`);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
+      return;
+    }
+
+    const resolvedAgent = await agent;
+
+    // Direct compatibility with AI SDK v5 interfaces
+    console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+
+    try {
+      const stream = await resolvedAgent.streamVNext(normalizedMessages, {
+        format: 'aisdk',
+        memory: {
+          thread: sessionId,
+          resource: "customer-identification",
+        },
+      });
+
+      // Use toUIMessageStreamResponse() for proper AI SDK v5 format
+      console.log(`🔄 [AI SDK v5] Using toUIMessageStreamResponse for proper streaming format`);
+
+      const uiResponse = stream.toUIMessageStreamResponse();
+
+      // Extract the readable stream from the Response
+      if (uiResponse.body) {
+        // Set appropriate headers from the Response object
+        uiResponse.headers.forEach((value: string, key: string) => {
+          res.setHeader(key, value);
+        });
+
+        // Override/add CORS headers to ensure they're set
+        const origin = req.headers.origin;
+        const allowedOrigins = getAllowedOrigins();
+
+        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+          res.setHeader('Access-Control-Allow-Origin', origin || '*');
+          res.setHeader('Access-Control-Allow-Credentials', 'true');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+        }
+
+        // Pipe the response body to Express response
+        const reader = uiResponse.body.getReader();
+        const pump = async () => {
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) {
+                res.end();
+                break;
+              }
+              res.write(value);
+            }
+          } catch (error) {
+            console.error('❌ Stream pump error:', error);
+            res.end();
+          }
+        };
+
+        pump();
+      } else {
+        // Fallback: try to get the response as text
+        try {
+          const text = await uiResponse.text();
+          res.send(text);
+        } catch (error) {
+          console.error('❌ UI Response handling error:', error);
+          res.status(500).json({ error: 'Streaming failed' });
+        }
+      }
+
+    } catch (streamError) {
+      console.error(`❌ [AI SDK v5] GET Stream error:`, streamError);
+
+      // Send error response in AI SDK v5 format
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      // Override/add CORS headers for error response too
+      const origin = req.headers.origin;
+      const allowedOrigins = getAllowedOrigins();
+
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin || '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+      }
+
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
+    }
+
+  } catch (error: unknown) {
+    console.error("❌ [AI SDK v5] Stream error:", error);
+    const message = error instanceof Error ? error.message : "Internal server error";
+    return res.status(500).json({ error: message });
+  }
+});
+
+// Main POST streaming endpoint - handles both direct calls and redirects from /api/test/stream
+app.post("/test/stream", async (req: Request, res: Response) => {
+  try {
+    console.log(`🤖 [AI SDK v5] POST /test/stream called`);
+
+    // Normalize messages for UI format
+    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const sessionId = getSessionId(req);
+
+    // Start streaming immediately with acknowledgment
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    // Send initial message ID immediately
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
+    console.log(`🚀 [FAST START] Streaming initiated immediately for session: ${sessionId}`);
+
+    // Send a quick acknowledgment chunk to show we're alive
+    res.write(`0:"Starting AI response..."\n`);
+    console.log(`⚡ [QUICK ACK] Sent immediate acknowledgment`);
+
+    const normalizedMessages = messages.map((msg: any) => ({
+      role: msg.role,
+      content: msg.content || msg.parts?.map((part: any) => part.text).join('') || ''
+    }));
+
+    console.log(`🔍 POST Normalized messages:`, JSON.stringify(normalizedMessages, null, 2));
+
+    // Get agent for customer identification (with timing)
+    const agentStart = Date.now();
+    console.log(`⏱️ [TIMING] Starting agent retrieval...`);
+    const agent = await getAgentById("customer-identification");
+    const agentRetrieveTime = Date.now() - agentStart;
+    console.log(`⏱️ [TIMING] Agent retrieved in ${agentRetrieveTime}ms`);
+
+    if (!agent) {
+      console.error(`❌ Agent not found, sending error`);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
+      return;
+    }
+
+    const resolveStart = Date.now();
+    const resolvedAgent = await agent;
+    const resolveTime = Date.now() - resolveStart;
+    console.log(`⏱️ [TIMING] Agent resolved in ${resolveTime}ms`);
+
+    // Direct compatibility with AI SDK v5 interfaces
+    console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+
+    try {
+      const stream = await resolvedAgent.streamVNext(normalizedMessages, {
+        format: 'aisdk',
+        memory: {
+          thread: sessionId,
+          resource: "customer-identification",
+        },
+      });
+
+      // Use toUIMessageStreamResponse() for proper AI SDK v5 format
+      console.log(`🔄 [AI SDK v5] Using toUIMessageStreamResponse for proper streaming format`);
+
+      const uiResponse = stream.toUIMessageStreamResponse();
+
+      // Extract the readable stream from the Response
+      if (uiResponse.body) {
+        // Set appropriate headers from the Response object
+        uiResponse.headers.forEach((value: string, key: string) => {
+          res.setHeader(key, value);
+        });
+
+        // Override/add CORS headers to ensure they're set
+        const origin = req.headers.origin;
+        const allowedOrigins = getAllowedOrigins();
+
+        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+          res.setHeader('Access-Control-Allow-Origin', origin || '*');
+          res.setHeader('Access-Control-Allow-Credentials', 'true');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+        }
+
+        // Pipe the response body to Express response
+        const reader = uiResponse.body.getReader();
+        const pump = async () => {
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) {
+                res.end();
+                break;
+              }
+              res.write(value);
+            }
+          } catch (error) {
+            console.error('❌ Stream pump error:', error);
+            res.end();
+          }
+        };
+
+        pump();
+      } else {
+        // Fallback: try to get the response as text
+        try {
+          const text = await uiResponse.text();
+          res.send(text);
+        } catch (error) {
+          console.error('❌ UI Response handling error:', error);
+          res.status(500).json({ error: 'Streaming failed' });
+        }
+      }
+
+    } catch (streamError) {
+      console.error(`❌ [AI SDK v5] POST Stream error:`, streamError);
+
+      // Send error response in AI SDK v5 format
+      const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      // Override/add CORS headers for error response too
+      const origin = req.headers.origin;
+      const allowedOrigins = getAllowedOrigins();
+
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin || '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+      }
+
+      res.write(`f:{"messageId":"${messageId}"}\n`);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
+    }
+
+  } catch (error: unknown) {
+    console.error("❌ [AI SDK v5] POST Stream error:", error);
+    const message = error instanceof Error ? error.message : "Internal server error";
+    return res.status(500).json({ error: message });
+  }
+});
+
+// Also support POST requests for compatibility - direct handling for /api/test/stream
 app.post("/api/test/stream", async (req: Request, res: Response) => {
   try {
     console.log(`🤖 [AI SDK v5] POST /api/test/stream called`);
@@ -1971,7 +2346,8 @@ app.post("/api/test/stream", async (req: Request, res: Response) => {
     // Get agent for customer identification
     const agent = await getAgentById("customer-identification");
     if (!agent) {
-      return res.status(500).json({ error: "Customer identification agent not found" });
+      console.error(`❌ Agent not found, sending error`);
+      return res.status(500).json({ error: 'Agent not found' });
     }
 
     const resolvedAgent = await agent;
@@ -1988,24 +2364,30 @@ app.post("/api/test/stream", async (req: Request, res: Response) => {
         },
       });
 
-      // Direct compatibility with AI SDK v5 interfaces - streamVNext format
-      console.log(`🔄 [AI SDK v5] Using streamVNext for direct AI SDK v5 compatibility`);
+      // Use toUIMessageStreamResponse() for proper AI SDK v5 format
+      console.log(`🔄 [AI SDK v5] Using toUIMessageStreamResponse for proper streaming format`);
 
-      // Get the AI SDK v5 Response object
       const uiResponse = stream.toUIMessageStreamResponse();
 
-      // Apply Response headers to Express response
-      uiResponse.headers.forEach((value, key) => {
-        res.setHeader(key, value);
-      });
-
-      // Set status if available
-      if (uiResponse.status) {
-        res.status(uiResponse.status);
-      }
-
-      // Stream the Response body to Express response
+      // Extract the readable stream from the Response
       if (uiResponse.body) {
+        // Set appropriate headers from the Response object
+        uiResponse.headers.forEach((value: string, key: string) => {
+          res.setHeader(key, value);
+        });
+
+        // Override/add CORS headers to ensure they're set
+        const origin = req.headers.origin;
+        const allowedOrigins = getAllowedOrigins();
+
+        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+          res.setHeader('Access-Control-Allow-Origin', origin || '*');
+          res.setHeader('Access-Control-Allow-Credentials', 'true');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+        }
+
+        // Pipe the response body to Express response
         const reader = uiResponse.body.getReader();
         const pump = async () => {
           try {
@@ -2022,10 +2404,19 @@ app.post("/api/test/stream", async (req: Request, res: Response) => {
             res.end();
           }
         };
+
         pump();
       } else {
-        res.end();
+        // Fallback: try to get the response as text
+        try {
+          const text = await uiResponse.text();
+          res.send(text);
+        } catch (error) {
+          console.error('❌ UI Response handling error:', error);
+          res.status(500).json({ error: 'Streaming failed' });
+        }
       }
+
     } catch (streamError) {
       console.error(`❌ [AI SDK v5] POST Stream error:`, streamError);
 
@@ -2035,6 +2426,17 @@ app.post("/api/test/stream", async (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
+
+      // Override/add CORS headers for error response too
+      const origin = req.headers.origin;
+      const allowedOrigins = getAllowedOrigins();
+
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin || '*');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
+      }
 
       res.write(`f:{"messageId":"${messageId}"}\n`);
       res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
@@ -2051,6 +2453,7 @@ app.post("/api/test/stream", async (req: Request, res: Response) => {
 
 app.post("/sanden-dev/api/test/stream", async (req: Request, res: Response) => {
   try {
+
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const sessionId = getSessionId(req);
     const agent = await getAgentById("customer-identification");
@@ -2076,42 +2479,46 @@ app.post("/sanden-dev/api/test/stream", async (req: Request, res: Response) => {
       },
     });
 
-    // Get the UI message stream response (SDKv5 compatible)
-    const uiResponse = stream.toUIMessageStreamResponse();
+    // Use direct streaming in AI SDK v5 format for better performance
+    console.log(`🔄 [AI SDK v5] Streaming directly in AI SDK v5 format`);
 
-    // For Express compatibility, we need to manually handle the Response object
-    if (uiResponse.body) {
-      res.setHeader('Content-Type', uiResponse.headers.get('Content-Type') || 'text/plain');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
+    // Set streaming headers for AI SDK v5 format
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
 
-      const reader = uiResponse.body.getReader();
-      const pump = async () => {
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-              res.end();
-              break;
-            }
-            res.write(value);
+    // Generate message ID
+    const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    res.write(`f:{"messageId":"${messageId}"}\n`);
+
+    let totalLength = 0;
+    try {
+      // Stream text chunks directly in AI SDK v5 format
+      for await (const chunk of stream.textStream) {
+        if (typeof chunk === 'string') {
+          // Send each character as a separate chunk (AI SDK v5 format)
+          for (const char of chunk) {
+            const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+            res.write(`0:"${escaped}"\n`);
+            totalLength++;
           }
-        } catch (error) {
-          console.error('❌ Stream pump error:', error);
-          res.end();
         }
-      };
-
-      pump();
-    } else {
-      try {
-        const text = await uiResponse.text();
-        res.send(text);
-      } catch (error) {
-        console.error('❌ UI Response handling error:', error);
-        res.status(500).json({ error: 'Streaming failed' });
       }
+
+      // Send finish metadata
+      res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${totalLength}}}\n`);
+
+      console.log(`✅ [AI SDK v5] Streaming complete, total characters: ${totalLength}`);
+      res.end();
+
+    } catch (streamError) {
+      console.error(`❌ [AI SDK v5] Streaming error:`, streamError);
+      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+      res.end();
     }
 
   } catch (error: unknown) {
@@ -2471,34 +2878,42 @@ app.post("/api/plamo/generate", async (req: Request, res: Response) => {
   }
 });
 
-// Catch-all route to debug unmatched requests (skip API routes)
-app.use((req: Request, res: Response) => {
-  if (req.path.startsWith('/api/')) {
-    // Skip API routes - let them fall through
-    return res.status(404).json({
-      error: 'API endpoint not found',
-      method: req.method,
-      url: req.originalUrl,
-      path: req.path
-    });
+
+// UI proxy for non-API routes
+app.use((req: Request, res: Response, next: NextFunction) => {
+  // Skip API routes and health checks
+  if (req.path.startsWith('/api/') ||
+      req.path.startsWith('/health') ||
+      req.path.startsWith('/plamo/')) {
+    return next();
   }
 
-  console.log(`🚨🚨🚨 UNMATCHED REQUEST: ${req.method} ${req.originalUrl} 🚨🚨🚨`);
-  res.status(404).json({
-    error: 'Endpoint not found',
-    method: req.method,
-    url: req.originalUrl,
-    path: req.path
-  });
-});
+  // For UI routes, proxy to the remote demo site
+  console.log(`🌐 UI Proxy: ${req.method} ${req.path} -> demo.dev-maestra.vottia.me`);
 
-// Disable serving local static UI; UI is hosted externally
-app.get('/', (req: Request, res: Response) => {
-  res.status(200).send('Sanden Mastra backend is running.');
+  const proxy = createProxyMiddleware({
+    target: 'https://demo.dev-maestra.vottia.me',
+    changeOrigin: true,
+    timeout: 90000,
+    proxyTimeout: 90000,
+    onProxyReq: (proxyReq, req, res) => {
+      // Remove accept-encoding to avoid compression issues
+      proxyReq.removeHeader('accept-encoding');
+    },
+    onProxyRes: (proxyRes, req, res) => {
+      console.log(`✅ UI Proxy: ${req.method} ${req.path} -> ${proxyRes.statusCode}`);
+    },
+    onError: (err, req, res) => {
+      console.error('❌ UI Proxy error:', err.message);
+      res.status(500).send('UI temporarily unavailable');
+    }
+  });
+
+  proxy(req, res, next);
 });
 
 // Start server
-const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3000; // Use PORT env var or default to 3000
+const PORT = process.env.PORT ? parseInt(process.env.PORT) : 80; // Use PORT env var or default to 80
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   const actualPort = (server.address() as any)?.port || PORT;
@@ -2518,12 +2933,14 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`   - POST /api/plamo/chat/completions (streaming)`);
   console.log(`   - POST /api/plamo/generate (non-streaming)`);
   console.log(`🔗 Health check: GET /health`);
+  console.log(`🌐 UI: http://localhost:${actualPort} -> demo.dev-maestra.vottia.me`);
+  console.log(`🎯 UI loads from remote, API calls handled locally on port ${actualPort}!`);
 });
 
-// Set server timeout to 60 seconds for long-running requests
-server.timeout = 60000;
-server.keepAliveTimeout = 65000;
-server.headersTimeout = 66000;
+// Set server timeout to 120 seconds for long-running streaming requests
+server.timeout = 120000;
+server.keepAliveTimeout = 125000;
+server.headersTimeout = 126000;
 
 // Graceful shutdown
 process.on('SIGTERM', () => {

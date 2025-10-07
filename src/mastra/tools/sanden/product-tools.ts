@@ -54,9 +54,10 @@ export const getProductsByCustomerIdTool = createTool({
 
     try {
       const result = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+        spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is", // Same spreadsheet as repair history
         instructions: `Get all products for customer ID: ${customerId}`,
-        worksheet: "Products",
-        lookup_key: "COL$B",
+        worksheet: "products",
+        lookup_key: "顧客ID",
         lookup_value: customerId,
         row_count: "50"
       });
@@ -92,10 +93,12 @@ export const hybridGetProductsByCustomerIdTool = createTool({
     message: z.string(),
   }),
   execute: async ({ context }: { context: any }) => {
+    console.log(`🚀 [PRODUCT TOOL] hybridGetProductsByCustomerIdTool called with context:`, JSON.stringify(context, null, 2));
+
     // Use standardized customer context handling
     const toolContext = createToolContext(context);
     const validation = validateCustomerId(toolContext);
-    
+
     if (!validation.isValid) {
       console.log(`❌ [DEBUG] Customer ID validation failed: ${validation.errorMessage}`);
       return {
@@ -110,10 +113,11 @@ export const hybridGetProductsByCustomerIdTool = createTool({
 
     try {
       console.log(`🔍 [DEBUG] Getting products for customer ID: ${customerId}`);
-      
+
       const result = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+        spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is", // Same spreadsheet as repair history
         instructions: `Get all products for customer ID: ${customerId}`,
-        worksheet: "Products",
+        worksheet: "products",
         lookup_key: "顧客ID",
         lookup_value: customerId,
         row_count: "50"
@@ -169,11 +173,24 @@ export const hybridGetProductsByCustomerIdTool = createTool({
         }));
         
         console.log(`✅ [DEBUG] Formatted products:`, JSON.stringify(products, null, 2));
-        
+
+        // Format the product data for display (similar to repair history formatting)
+        let formattedProducts = "";
+        if (products.length > 0) {
+          formattedProducts = `**${customerId}の登録製品 (${products.length}件)**\n\n`;
+          products.forEach((product: any, idx: number) => {
+            formattedProducts += `製品ID: ${product.productId}\n`;
+            formattedProducts += `製品カテゴリ: ${product.productCategory}\n`;
+            formattedProducts += `型式: ${product.model}\n`;
+            formattedProducts += `シリアル番号: ${product.serialNumber}\n`;
+            formattedProducts += `保証状況: ${product.warrantyStatus}\n\n`;
+          });
+        }
+
         return {
           success: true,
           data: products,
-          message: `顧客ID ${customerId} の製品情報を取得しました。`,
+          message: formattedProducts,
         };
       } else {
         console.log(`❌ [DEBUG] No product records found for customer ID: ${customerId}`);
@@ -379,8 +396,9 @@ async function searchProducts(
 ) {
   try {
     const results = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
+      spreadsheet: "1Ojv-SeOaIt7aqiLlNhUnWZLax87r8RqG83lg03nS1is", // Same spreadsheet as repair history
       instructions: "製品検索 (partial match app-side)",
-      worksheet: "Products",
+      worksheet: "products",
       lookup_key: "製品カテゴリ",
       lookup_value: category || "",
     });
