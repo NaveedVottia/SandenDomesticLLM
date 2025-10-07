@@ -1,101 +1,29 @@
 import { z } from "zod";
 import { createTool } from "@mastra/core/tools";
-// Aurora DSQL connection using direct PostgreSQL with IAM authentication
-import { Pool } from 'pg';
-import { execSync } from 'child_process';
+import { auroraDSQL } from "../../../integrations/aurora-dsql.js";
 
-// Aurora DSQL connection configuration
-const AURORA_CONFIG = {
-  host: '5ftgr2leaqfvsylkjb3pencbju.dsql.ap-northeast-1.on.aws',
-  port: 5432,
-  user: 'admin',
-  database: 'postgres',
-  ssl: {
-    rejectUnauthorized: false
-  }
-};
-
-let auroraPool: Pool | null = null;
-let tokenExpiry: Date | null = null;
-
-// Generate fresh IAM authentication token
-async function generateAuroraToken(): Promise<string> {
-  try {
-    const token = execSync(
-      'aws dsql generate-db-connect-admin-auth-token --hostname 5ftgr2leaqfvsylkjb3pencbju.dsql.ap-northeast-1.on.aws --region ap-northeast-1',
-      { encoding: 'utf8' }
-    ).trim();
-
-    tokenExpiry = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
-    return token;
-  } catch (error) {
-    throw new Error(`Failed to generate Aurora DSQL token: ${(error as Error).message}`);
-  }
-}
-
-// Get or create connection pool with fresh token
-async function getAuroraPool(): Promise<Pool> {
-  if (!auroraPool || !tokenExpiry || tokenExpiry.getTime() < Date.now()) {
-    if (auroraPool) {
-      auroraPool.end();
-    }
-
-    const token = await generateAuroraToken();
-    auroraPool = new Pool({
-      ...AURORA_CONFIG,
-      password: token,
-      connectionTimeoutMillis: 10000,
-    });
-
-    console.log('✅ Aurora DSQL connection pool created/refreshed');
-  }
-
-  return auroraPool;
-}
-
-// Test connection function
-async function testConnection(): Promise<boolean> {
-  try {
-    const pool = await getAuroraPool();
-    const client = await pool.connect();
-    await client.query('SELECT 1');
-    client.release();
-    console.log('✅ Aurora DSQL connection successful');
-    return true;
-  } catch (error) {
-    console.error('❌ Aurora DSQL connection failed:', error);
-    return false;
-  }
-}
-
-// Generic query function
+/**
+ * Execute a query with proper error handling and logging
+ */
 async function executeQuery(query: string, params: any[] = []) {
-  const pool = await getAuroraPool();
-  const client = await pool.connect();
-
   try {
-    const result = await client.query(query, params);
+    const result = await auroraDSQL.query(query, params);
     return result;
   } catch (error) {
-    // If authentication fails, try refreshing token
-    if (error instanceof Error && (error.message.includes('authentication') || error.message.includes('password'))) {
-      console.log('🔄 Authentication failed, refreshing token...');
-      tokenExpiry = null; // Force token refresh
-      const freshPool = await getAuroraPool();
-      const freshClient = await freshPool.connect();
-
-      try {
-        const result = await freshClient.query(query, params);
-        freshClient.release();
-        return result;
-      } finally {
-        freshClient.release();
-      }
-    }
-
+    console.error('Database query error:', error);
     throw error;
-  } finally {
-    client.release();
+  }
+}
+
+/**
+ * Test connection function using the consolidated connection
+ */
+async function testConnection(): Promise<boolean> {
+  try {
+    return await auroraDSQL.testConnection();
+  } catch (error) {
+    console.error('❌ Aurora DSQL connection test failed:', error);
+    return false;
   }
 }
 
@@ -522,6 +450,58 @@ export const auroraCustomerTools = {
         return {
           success: false,
           message: "データベース接続テスト中にエラーが発生しました。",
+          error: error instanceof Error ? error.message : 'Unknown error',
+        };
+      }
+    },
+  }),
+
+  // Get database connection metrics
+  getDatabaseMetrics: createTool({
+    id: "getDatabaseMetrics",
+    description: "Get Aurora DSQL connection and performance metrics",
+    inputSchema: z.object({
+      sessionId: z.string().describe("Session ID for tracking"),
+    }),
+    execute: async ({ context }: { context: any }) => {
+      try {
+        const metrics = auroraDSQL.getMetrics();
+        return {
+          success: true,
+          message: "データベースメトリクスを取得しました。",
+          data: metrics,
+          timestamp: new Date().toISOString(),
+        };
+      } catch (error) {
+        return {
+          success: false,
+          message: "メトリクス取得中にエラーが発生しました。",
+          error: error instanceof Error ? error.message : 'Unknown error',
+        };
+      }
+    },
+  }),
+
+  // Get database performance analysis and recommendations
+  getDatabasePerformanceAnalysis: createTool({
+    id: "getDatabasePerformanceAnalysis",
+    description: "Get Aurora DSQL performance analysis with optimization recommendations",
+    inputSchema: z.object({
+      sessionId: z.string().describe("Session ID for tracking"),
+    }),
+    execute: async ({ context }: { context: any }) => {
+      try {
+        const analysis = auroraDSQL.getPerformanceAnalysis();
+        return {
+          success: true,
+          message: "データベース性能分析を取得しました。",
+          data: analysis,
+          timestamp: new Date().toISOString(),
+        };
+      } catch (error) {
+        return {
+          success: false,
+          message: "性能分析取得中にエラーが発生しました。",
           error: error instanceof Error ? error.message : 'Unknown error',
         };
       }

@@ -49,21 +49,36 @@ const enhancedLookupCustomerFromDatabase = {
       const result = await orchestratorTools.lookupCustomerFromDatabase.execute(args);
       console.log("✅ [ENHANCED] lookupCustomerFromDatabase result:", JSON.stringify(result, null, 2));
 
-      // If customer found, store in session memory
-      if (result.found && result.customerData && args.sessionId) {
+      // If customer found, store in both session memory and shared memory
+      if (result.found && result.customerData) {
         const { sessionMemorySet } = await import("../../tools/sanden/memory-tools.js");
         const customerData = result.customerData;
 
-        await sessionMemorySet(args.sessionId, "customerId", customerData.customerId);
-        await sessionMemorySet(args.sessionId, "storeName", customerData.companyName || customerData.storeName);
-        await sessionMemorySet(args.sessionId, "email", customerData.email);
-        await sessionMemorySet(args.sessionId, "phone", customerData.phone);
-        await sessionMemorySet(args.sessionId, "location", customerData.location);
-        await sessionMemorySet(args.sessionId, "lastInteraction", new Date().toISOString());
-        await sessionMemorySet(args.sessionId, "currentAgent", "customer-identification");
-        await sessionMemorySet(args.sessionId, "sessionStart", new Date().toISOString());
+        // Store in shared memory for cross-agent access
+        sharedMemory.set("customerId", customerData.customerId);
+        sharedMemory.set("storeName", customerData.companyName || customerData.storeName);
+        sharedMemory.set("email", customerData.email);
+        sharedMemory.set("phone", customerData.phone);
+        sharedMemory.set("location", customerData.location);
+        sharedMemory.set("lastInteraction", new Date().toISOString());
+        sharedMemory.set("currentAgent", "customer-identification");
+        sharedMemory.set("sessionStart", new Date().toISOString());
 
-        console.log(`💾 [SESSION] Stored customer ${customerData.customerId} in session ${args.sessionId}`);
+        // Also store in session memory if sessionId provided
+        if (args.sessionId) {
+          await sessionMemorySet(args.sessionId, "customerId", customerData.customerId);
+          await sessionMemorySet(args.sessionId, "storeName", customerData.companyName || customerData.storeName);
+          await sessionMemorySet(args.sessionId, "email", customerData.email);
+          await sessionMemorySet(args.sessionId, "phone", customerData.phone);
+          await sessionMemorySet(args.sessionId, "location", customerData.location);
+          await sessionMemorySet(args.sessionId, "lastInteraction", new Date().toISOString());
+          await sessionMemorySet(args.sessionId, "currentAgent", "customer-identification");
+          await sessionMemorySet(args.sessionId, "sessionStart", new Date().toISOString());
+
+          console.log(`💾 [SESSION] Stored customer ${customerData.customerId} in session ${args.sessionId}`);
+        }
+
+        console.log(`💾 [SHARED] Stored customer ${customerData.customerId} in shared memory`);
       }
 
       return result;

@@ -33,16 +33,61 @@ const WORKING_MEMORY_TEMPLATE = `# Customer Profile
 - **Current Agent**: {{currentAgent}}
 - **Session Start**: {{sessionStart}}`;
 
-// Safe memory getter with Aurora DSQL encryption fallback
+// Enhanced memory corruption detection for Aurora DSQL encryption issues
+const isCorruptedValue = (value: any): boolean => {
+  if (!value) return false;
+
+  // Check for string values that are suspiciously long (likely encrypted data)
+  if (typeof value === 'string' && value.length > 500) {
+    // Additional checks for encryption artifacts
+    const hasBinaryChars = /[\x00-\x1F\x7F-\x9F]/.test(value); // Control characters
+    const hasRepeatedPatterns = /(.{10,})\1{2,}/.test(value); // Repeated patterns
+    const looksLikeBase64 = /^[A-Za-z0-9+/]*={0,2}$/.test(value) && value.length > 100;
+
+    if (hasBinaryChars || hasRepeatedPatterns || looksLikeBase64) {
+      return true;
+    }
+  }
+
+  // Check for objects that might be corrupted
+  if (typeof value === 'object' && value !== null) {
+    try {
+      // Try to serialize - corrupted objects might fail or produce huge strings
+      const serialized = JSON.stringify(value);
+      if (serialized.length > 10000) {
+        return true;
+      }
+      // Try to deserialize back - corrupted data might not round-trip
+      const deserialized = JSON.parse(serialized);
+      if (JSON.stringify(deserialized) !== serialized) {
+        return true;
+      }
+    } catch {
+      return true; // JSON operations failed - likely corrupted
+    }
+  }
+
+  return false;
+};
+
+// Safe memory getter with enhanced Aurora DSQL encryption fallback
 const safeMemoryGet = (key: string, defaultValue: any = null) => {
   try {
     const value = sharedMemory.get(key);
-    // Check if value looks corrupted (Aurora DSQL encryption issue)
-    if (value && typeof value === 'string' && value.length > 1000) {
-      console.warn(`⚠️ [MEMORY] Potential encryption corruption detected for key '${key}'`);
+
+    // Check if value is corrupted by Aurora DSQL encryption
+    if (isCorruptedValue(value)) {
+      console.warn(`⚠️ [MEMORY] Aurora DSQL encryption corruption detected for key '${key}' (type: ${typeof value}, length: ${value?.length || 'N/A'})`);
+      // Clear the corrupted value
+      try {
+        sharedMemory.set(key, null);
+      } catch (clearError) {
+        console.error(`❌ [MEMORY] Failed to clear corrupted key '${key}':`, clearError);
+      }
       return defaultValue;
     }
-    return value || defaultValue;
+
+    return value !== undefined ? value : defaultValue;
   } catch (error) {
     console.error(`❌ [MEMORY] Error retrieving key '${key}':`, error);
     return defaultValue;
@@ -76,8 +121,14 @@ export const sessionMemoryGet = async (sessionId: string, key: string, defaultVa
 
     // Check for corruption in session memory
     const value = session.memory[key];
-    if (value && typeof value === 'string' && value.length > 1000) {
-      console.warn(`⚠️ [SESSION-MEMORY] Potential corruption detected for session ${sessionId}, key '${key}'`);
+    if (isCorruptedValue(value)) {
+      console.warn(`⚠️ [SESSION-MEMORY] Aurora DSQL encryption corruption detected for session ${sessionId}, key '${key}' (type: ${typeof value}, length: ${value?.length || 'N/A'})`);
+      // Clear the corrupted value
+      try {
+        delete session.memory[key];
+      } catch (clearError) {
+        console.error(`❌ [SESSION-MEMORY] Failed to clear corrupted session key '${key}':`, clearError);
+      }
       return defaultValue;
     }
 

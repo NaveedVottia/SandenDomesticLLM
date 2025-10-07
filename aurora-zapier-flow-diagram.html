@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aurora DSQL + Zapier MCP Architecture</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            padding: 20px;
+            background: #f5f5f5;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background: white;
+            padding: 30px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        h1 {
+            color: #2c3e50;
+            text-align: center;
+            margin-bottom: 30px;
+        }
+        .flow-diagram {
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+        }
+        .flow-row {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 20px;
+        }
+        .component {
+            padding: 15px 20px;
+            border-radius: 8px;
+            text-align: center;
+            min-width: 120px;
+            font-weight: bold;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        .user {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+        }
+        .agent {
+            background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+            color: white;
+        }
+        .zapier {
+            background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
+            color: white;
+        }
+        .sheets {
+            background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
+            color: black;
+        }
+        .aurora {
+            background: linear-gradient(135deg, #fa709a 0%, #fee140 100%);
+            color: black;
+        }
+        .arrow {
+            font-size: 24px;
+            color: #666;
+        }
+        .decision {
+            background: linear-gradient(135deg, #a8edea 0%, #fed6e3 100%);
+            color: black;
+            border: 2px solid #666;
+        }
+        .path-label {
+            position: absolute;
+            top: -10px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: #333;
+            color: white;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+        }
+        .flow-path {
+            position: relative;
+            border-left: 3px solid #666;
+            padding-left: 20px;
+            margin-left: 20px;
+        }
+        .path-title {
+            font-weight: bold;
+            color: #2c3e50;
+            margin-bottom: 10px;
+        }
+        .path-description {
+            color: #666;
+            margin-bottom: 15px;
+        }
+        .legend {
+            margin-top: 30px;
+            padding: 20px;
+            background: #f8f9fa;
+            border-radius: 8px;
+        }
+        .legend-title {
+            font-weight: bold;
+            margin-bottom: 10px;
+        }
+        .legend-item {
+            display: flex;
+            align-items: center;
+            margin-bottom: 5px;
+        }
+        .legend-color {
+            width: 20px;
+            height: 20px;
+            border-radius: 4px;
+            margin-right: 10px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🔄 Aurora DSQL + Zapier MCP Architecture</h1>
+
+        <div class="flow-diagram">
+            <!-- User Input -->
+            <div class="flow-row">
+                <div class="component user">👤 User</div>
+                <div class="arrow">→</div>
+                <div class="component agent">🤖 Mastra Agent</div>
+            </div>
+
+            <!-- Decision Point -->
+            <div class="flow-row">
+                <div class="component decision">🧠 Agent Chooses Path</div>
+            </div>
+
+            <!-- Path Split -->
+            <div style="display: flex; justify-content: space-around; margin: 20px 0;">
+                <div class="flow-path" style="flex: 1;">
+                    <div class="path-label">PATH A: Business Operations</div>
+                    <div class="path-title">📊 Zapier MCP → Google Sheets</div>
+                    <div class="path-description">
+                        For customer interactions, logging, notifications, and business workflows
+                    </div>
+                    <div class="flow-row" style="justify-content: flex-start;">
+                        <div class="component agent">🤖 Agent</div>
+                        <div class="arrow">→</div>
+                        <div class="component zapier">🔗 Zapier MCP</div>
+                        <div class="arrow">→</div>
+                        <div class="component sheets">📋 Google Sheets</div>
+                    </div>
+                    <div style="margin-top: 10px; color: #666; font-size: 14px;">
+                        • Customer onboarding<br>
+                        • Repair scheduling<br>
+                        • Team notifications<br>
+                        • Business process automation
+                    </div>
+                </div>
+
+                <div class="flow-path" style="flex: 1;">
+                    <div class="path-label">PATH B: Data Operations</div>
+                    <div class="path-title">🗄️ Direct Aurora DSQL Tools</div>
+                    <div class="path-description">
+                        For secure data storage, complex queries, and compliance operations
+                    </div>
+                    <div class="flow-row" style="justify-content: flex-start;">
+                        <div class="component agent">🤖 Agent</div>
+                        <div class="arrow">→</div>
+                        <div class="component aurora">🔐 Aurora DSQL</div>
+                    </div>
+                    <div style="margin-top: 10px; color: #666; font-size: 14px;">
+                        • Customer data lookup<br>
+                        • Repair history queries<br>
+                        • Product management<br>
+                        • Secure data operations
+                    </div>
+                </div>
+            </div>
+
+            <!-- Data Synchronization -->
+            <div class="flow-row">
+                <div class="component sheets">📋 Sheets</div>
+                <div class="arrow">↔</div>
+                <div class="component aurora">🔐 Aurora DSQL</div>
+                <div style="margin-left: 20px; color: #666; font-size: 14px;">
+                    Background sync maintains data consistency
+                </div>
+            </div>
+        </div>
+
+        <div class="legend">
+            <div class="legend-title">📋 Architecture Benefits:</div>
+            <ul>
+                <li><strong>🧠 Intelligent Routing:</strong> Agents choose the right tool for each operation</li>
+                <li><strong>🔒 Security Layers:</strong> Aurora for encrypted data, Sheets for business visibility</li>
+                <li><strong>⚡ Performance:</strong> Direct Aurora access for complex queries, Sheets for quick operations</li>
+                <li><strong>🛡️ Reliability:</strong> If one path fails, agents can use alternatives</li>
+                <li><strong>📊 Monitoring:</strong> Both systems provide operational visibility</li>
+            </ul>
+        </div>
+
+        <div style="margin-top: 30px; padding: 20px; background: #e8f4fd; border-radius: 8px;">
+            <h3 style="margin-top: 0; color: #2c3e50;">🎯 Key Insight:</h3>
+            <p style="margin-bottom: 0; color: #555;">
+                Unlike the "Sheets first, Aurora second" model, your system features <strong>dual-path architecture</strong>
+                where Mastra agents intelligently route operations to the most appropriate tool - either Zapier MCP
+                for business workflows or Aurora DSQL tools for secure data operations.
+            </p>
+        </div>
+    </div>
+</body>
+</html>

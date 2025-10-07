@@ -2896,18 +2896,18 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     changeOrigin: true,
     timeout: 90000,
     proxyTimeout: 90000,
-    onProxyReq: (proxyReq, req, res) => {
+    onProxyReq: (proxyReq: any, req: any, res: any) => {
       // Remove accept-encoding to avoid compression issues
       proxyReq.removeHeader('accept-encoding');
     },
-    onProxyRes: (proxyRes, req, res) => {
+    onProxyRes: (proxyRes: any, req: any, res: any) => {
       console.log(`✅ UI Proxy: ${req.method} ${req.path} -> ${proxyRes.statusCode}`);
     },
-    onError: (err, req, res) => {
+    onError: (err: any, req: any, res: any) => {
       console.error('❌ UI Proxy error:', err.message);
       res.status(500).send('UI temporarily unavailable');
     }
-  });
+  } as any);
 
   proxy(req, res, next);
 });

@@ -172,19 +172,28 @@ This tool automatically logs the booking and returns a completion message.
 
 ## If the user selects option 1:
 
-1. Use the hybridCreateLogEntry tool to record to the LOGS sheet with this data:
+Use the confirmAndLogRepair tool with the collected data to record to both the LOGS sheet and create a calendar event:
 
-   Name: [contact person's name]
-   phone: [phone number]
-   date: [preferred date and time]
-   machine: [target machine]
-   会社名, company name: [from customer profile]
-   メールアドレス, email address: [from customer profile]
-   顧客ID, customer ID: [from customer profile]
+confirmAndLogRepair({
+  customerId: "[customer ID from shared memory]",
+  storeName: "[company name from shared memory]",
+  email: "[email from shared memory]",
+  phone: "[phone from shared memory]",
+  location: "[location from shared memory]",
+  appointment: {
+    dateTimeISO: "[date/time in ISO format]",
+    display: "[human readable date/time]"
+  },
+  issue: "[collected issue description]",
+  contactName: "[collected contact person's name]",
+  contactPhone: "[collected contact person's phone]",
+  machineLabel: "[collected machine information]"
+})
 
-2. Show the confirmation message:
-
-The on site repair booking has been completed. The details have been recorded. Our staff will contact you later.
+This tool automatically:
+1. Records the booking to the LOGS worksheet
+2. Creates a calendar event for the repair
+3. Returns a confirmation message
 
 ## If the user selects option 2:
 
@@ -192,7 +201,7 @@ Restart from Step 1.
 
 # Required Tool
 
-hybridCreateLogEntry: Must be executed when finalizing the booking to record to the LOGS sheet
+confirmAndLogRepair: Must be executed when finalizing the booking to record to both LOGS sheet and calendar
 
 # Database Column Names, Must Use
 
