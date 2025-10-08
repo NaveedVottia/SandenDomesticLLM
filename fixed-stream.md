@@ -265,6 +265,80 @@ After these fixes:
 - Streaming starts immediately with acknowledgment chunks (no 20+ second delay)
 - Performance logs will show timing breakdowns for optimization
 
+## 6. CORS Conflict Resolution and Plamo Cleanup
+
+### Problem
+After server restart, CORS errors reappeared due to multiple conflicting CORS configurations:
+- Global `cors` middleware (correct implementation)
+- Manual CORS headers scattered throughout streaming endpoints (conflicting)
+- Redundant OPTIONS handlers for different endpoints (conflicting)
+- Special middleware for streaming endpoints that manually set CORS (conflicting)
+- Plamo-related code and routes that were no longer needed
+
+### Root Cause Analysis
+The CORS middleware was correctly configured to read from the `CORS_ORIGIN` environment variable, but manual CORS header settings throughout the codebase were overriding and conflicting with the global middleware. This created inconsistent CORS behavior where some requests worked while others failed with "Access-Control-Allow-Origin Missing Header" errors.
+
+### Solution Implemented
+**1. Consolidated CORS Configuration:**
+- Removed all manual `Access-Control-Allow-*` header settings from streaming endpoints
+- Removed redundant OPTIONS handlers that were duplicating the cors middleware functionality
+- Removed special middleware for streaming endpoints that manually set CORS headers
+- Let the single global `cors` middleware handle all CORS logic automatically
+
+**2. Removed Conflicting Code Patterns:**
+```typescript
+// REMOVED: Manual CORS headers in streaming endpoints
+res.setHeader('Access-Control-Allow-Origin', origin || '*');
+res.setHeader('Access-Control-Allow-Credentials', 'true');
+res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+
+// REMOVED: Redundant OPTIONS handlers
+app.options(["/api/test/stream", "/test/stream"], (req, res) => {
+  // Manual CORS logic...
+});
+
+// REMOVED: Special streaming middleware
+app.use(["/api/test/stream", "/test/stream"], (req, res, next) => {
+  // Manual CORS headers...
+});
+```
+
+**3. Plamo Code Removal:**
+- Removed `plamoProvider` import from `src/integrations/plamo-mastra.js`
+- Deleted all Plamo API routes (`/api/plamo/health`, `/api/plamo/chat/completions`, `/api/plamo/generate`)
+- Removed Plamo references from server startup logs
+- Cleaned up Plamo path checks in UI proxy middleware
+- Removed Plamo from available models configuration
+
+### Environment Configuration
+The CORS configuration now relies solely on the environment variable:
+```bash
+CORS_ORIGIN=https://demo.dev-maestra.vottia.me,https://mastra.demo.dev-maestra.vottia.me,https://dz5upvjnk4ew0.cloudfront.net
+```
+
+### Files Modified
+- `src/mastra-server.ts` - Removed manual CORS headers, OPTIONS handlers, and Plamo routes
+- Deleted: `src/integrations/plamo-mastra.js`, `src/integrations/plamo-mastra.ts`
+- Deleted: `src/simple-plamo-server.js`
+- Deleted: `test-plamo-simple.js`, `test-plamo-mastra.js`
+
+### Key Improvements
+- ✅ **Single Source of Truth**: One `cors` middleware handles all CORS logic
+- ✅ **Environment-Driven**: CORS origins configured via `CORS_ORIGIN` environment variable
+- ✅ **No Conflicts**: Removed all manual CORS header overrides
+- ✅ **Clean Architecture**: Eliminated redundant OPTIONS handlers and special middleware
+- ✅ **Plamo Removal**: Complete removal of unused Plamo integration code
+- ✅ **Consistent Behavior**: All endpoints now use the same CORS policy
+
+### Testing Results
+After implementing these fixes:
+- Server starts successfully without CORS-related errors
+- Requests from configured origins (`https://demo.dev-maestra.vottia.me/`) are processed correctly
+- HEAD, OPTIONS, and POST requests handled without CORS blocking
+- Streaming endpoints work reliably with proper CORS headers
+- No more "Access-Control-Allow-Origin Missing Header" errors
+
 ## For Future Reference
 When implementing new tools or endpoints:
 1. Use `createToolContext()` and `validateCustomerId()` for customer validation
@@ -272,11 +346,12 @@ When implementing new tools or endpoints:
 3. Use lowercase worksheet names consistently
 4. Prefer direct AI SDK v5 streaming with `streamVNext` and manual textStream iteration
 5. Send entire chunks, not individual characters, for proper streaming performance
-6. Always check CORS configuration for new endpoints
-7. Add OPTIONS handlers for CORS preflight requests on streaming endpoints
+6. **CRITICAL**: Never manually set CORS headers - let the global cors middleware handle all CORS
+7. **CRITICAL**: Never add redundant OPTIONS handlers - the cors middleware handles preflight automatically
 8. Set appropriate timeouts (120+ seconds) for long-running AI requests
 9. Initialize streaming response immediately to prevent connection timeouts
 10. Add legacy route compatibility (`/test/stream` → `/api/test/stream`)
 11. Ensure CORS middleware covers all route variations (not just primary paths)
 12. Send immediate acknowledgment chunks to show UI that streaming started
 13. Add performance timing logs to identify bottlenecks
+14. **CRITICAL**: Avoid adding special middleware that manually handles CORS - it will conflict with the global policy

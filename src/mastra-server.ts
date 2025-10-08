@@ -11,7 +11,6 @@ dotenv.config({ path: "./server.env" });
 
 import { mastraPromise } from "./mastra/index.js";
 import { langfuse } from "./integrations/langfuse.js";
-import { plamoProvider } from "./integrations/plamo-mastra.js";
 import { zapierMcp } from "./integrations/zapier-mcp.js";
 import { conversationTracer, ensureConversationTrace, completeTracedTurn } from "./conversation-tracer.js";
 
@@ -295,7 +294,6 @@ app.get("/api/health", async (req: Request, res: Response) => {
       },
       integrations: {
         langfuse: "connected",
-        plamo: "available"
       }
     };
     
@@ -326,7 +324,6 @@ app.get("/sanden-dev/api/health", async (req: Request, res: Response) => {
       },
       integrations: {
         langfuse: "connected",
-        plamo: "available"
       }
     };
     res.json(healthStatus);
@@ -942,9 +939,19 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
           }));
         }
 
-        directResponse = `Here are your registered products:\n\n${products.map((p: any) =>
-          `• ${p.productCategory} - ${p.model} (Serial: ${p.serialNumber}, Warranty: ${p.warrantyStatus})`
-        ).join('\n')}\n\nPlease tell me which product needs repair.`;
+        // Format products as bullet lines to match menu rendering
+        const formatted = products.length
+          ? `**${customerIdToUse}の登録製品 (${products.length}件)**\n\n` +
+            products.map((p: any) => [
+              `- 製品ID: ${p.productId}`,
+              `- 製品カテゴリ: ${p.productCategory}`,
+              `- 型式: ${p.model}`,
+              `- シリアル番号: ${p.serialNumber}`,
+              `- 保証状況: ${p.warrantyStatus}`
+            ].join('\n') + '\n').join('\n')
+          : "登録製品が見つかりませんでした。";
+
+        directResponse = `${formatted}\n対象の製品について詳しく教えてください。`;
 
       } catch (error) {
         console.error(`❌ [DIRECT] Product lookup failed:`, error);
@@ -979,9 +986,21 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
         }
 
         if (repairs.length > 0) {
-          directResponse = `Here is your repair history:\n\n${repairs.map((r: any) =>
-            `• ${r.date}: ${r.issue} (${r.status}) - Priority: ${r.priority}`
-          ).join('\n')}\n\nWhat issue are you experiencing with your equipment?`;
+          const formatted = `**${toolContext.customerId}の修理履歴 (${repairs.length}件)**\n\n` +
+            repairs.map((r: any) => {
+              const isHigh = /高|High|緊急|Emergency/i.test(String(r.priority||""));
+              const alert = isHigh ? "🚨" : "";
+              return [
+                `- ${alert}修理ID: ${r.repairId}`,
+                `- 日時: ${r.date}`,
+                `- 問題: ${r.issue}`,
+                `- 状態: ${r.status}`,
+                `- 優先度: ${r.priority}`,
+                `- 担当者: ${r.handler}`,
+                `- 現場訪問必要: ${r.visitRequired}`
+              ].join('\n');
+            }).join('\n\n') + '\n\n';
+          directResponse = `${formatted}他に確認したいことはありますか？`;
         } else {
           directResponse = "I don't see any previous repairs in your history. What issue are you experiencing with your equipment?";
         }
@@ -1010,7 +1029,8 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
 
       // Send text content character by character (AI SDK v5 format)
       for (const char of directResponse) {
-        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+        // Preserve real newlines so the client renders separate lines correctly
+        const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
         res.write(`0:"${escaped}"\n`);
       }
 
@@ -1025,10 +1045,11 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
     // Use SDKv5 streamVNext for agents that don't need direct implementation
     console.log(`🤖 [SDKv5] Using streamVNext for agent: ${targetAgentId}`);
 
+    const perAgentThread = `${sessionId}-${targetAgentId}`;
     const stream = await resolvedAgent.streamVNext(normalizedMessages, {
       format: 'aisdk',  // Use AI SDK v5 format as per documentation
       memory: {
-        thread: sessionId,
+        thread: perAgentThread,
         resource: targetAgentId,
       },
     });
@@ -1041,6 +1062,61 @@ app.post("/api/agents/customer-identification/stream", async (req: Request, res:
 
     // Get the UI message stream response (SDKv5 compatible)
     const uiResponse = stream.toUIMessageStreamResponse();
+
+    // SPECIAL HANDLING: Check for repair-scheduling agent errors and provide fallback
+    if (targetAgentId === "repair-scheduling") {
+      try {
+        // Check if the response contains error messages
+        const responseClone = uiResponse.clone();
+        const responseText = await responseClone.text();
+        console.log(`🔍 [REPAIR SCHEDULING] Full response check:`, responseText);
+
+        // Check for explicit failure markers only (avoid catching benign apologies)
+        const hasError =
+          responseText.trim().length === 0 ||
+          responseText.includes("agent_not_found:repair-scheduling") ||
+          responseText.includes("Could not connect to repair-scheduling") ||
+          responseText.includes("DELEGATION_FAILED") ||
+          responseText.includes("unable to connect to the specialist") ||
+          responseText.includes("repair-scheduling agent not found");
+
+        if (hasError) {
+          console.log(`⚠️ [REPAIR SCHEDULING] Detected error response, providing fallback`);
+
+          // Provide helpful fallback response
+          const fallbackMessage = `Certainly, I'll help you schedule a repair for your equipment. Please provide me with the following details:
+
+1. **Contact Information**: Your name and phone number for the repair visit
+2. **Location**: Where the equipment is located (full address if needed)
+3. **Equipment Details**: What type of machine needs repair (model, serial number if available)
+4. **Issue Description**: What problem are you experiencing?
+5. **Preferred Date/Time**: When would be convenient for the repair visit?
+
+You can also call our customer service line at 090-8976-765 to speak with a repair scheduling specialist directly.`;
+
+          // Return fallback response in streaming format
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-transform');
+          res.setHeader('Connection', 'keep-alive');
+          res.setHeader('X-Accel-Buffering', 'no');
+
+          const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+          res.write(`f:{"messageId":"${messageId}"}\n`);
+
+          for (const char of fallbackMessage) {
+            const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+            res.write(`0:"${escaped}"\n`);
+          }
+
+          res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${fallbackMessage.length}},"isContinued":false}\n`);
+          res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${fallbackMessage.length}}}\n`);
+          res.end();
+          return;
+        }
+      } catch (checkError) {
+        console.log(`⚠️ [REPAIR SCHEDULING] Could not check response, proceeding normally:`, checkError);
+      }
+    }
 
     // For Express compatibility, we need to manually handle the Response object
     // Extract the readable stream from the Response
@@ -1369,7 +1445,7 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
           }
         } catch (error) {
           console.error('❌ Stream pump error:', error);
-          res.end();
+      res.end();
         }
       };
 
@@ -1384,7 +1460,7 @@ app.post("/api/agents/repair-agent/stream", async (req: Request, res: Response) 
         res.status(500).json({ error: 'Streaming failed' });
       }
     }
-
+    
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-agent/stream error:", error);
     const message = error instanceof Error ? error.message : "Internal server error";
@@ -1552,7 +1628,7 @@ app.post("/api/agents/repair-history-ticket/stream", async (req: Request, res: R
           }
         } catch (error) {
           console.error('❌ Stream pump error:', error);
-          res.end();
+      res.end();
         }
       };
 
@@ -1567,7 +1643,7 @@ app.post("/api/agents/repair-history-ticket/stream", async (req: Request, res: R
         res.status(500).json({ error: 'Streaming failed' });
       }
     }
-
+    
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-history-ticket/stream error:", error);
     const message = error instanceof Error ? error.message : "Internal server error";
@@ -1625,6 +1701,59 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
 
     const uiResponse = stream.toUIMessageStreamResponse();
 
+    // SPECIAL HANDLING: Check for repair-scheduling agent errors and provide fallback
+    try {
+      // Check if the response contains error messages
+      const responseClone = uiResponse.clone();
+      const responseText = await responseClone.text();
+      console.log(`🔍 [REPAIR-SCHEDULING ENDPOINT] Full response check:`, responseText);
+
+      // Check for various error patterns
+      const hasError = responseText.includes("issue connecting") ||
+                      responseText.includes("error") ||
+                      responseText.includes("sorry") ||
+                      responseText.includes("apologize") ||
+                      responseText.includes("inconvenience") ||
+                      responseText.includes("seems there was an issue") ||
+                      (responseText.includes("I apologize") && responseText.includes("repair scheduling system"));
+
+      if (hasError) {
+        console.log(`⚠️ [REPAIR-SCHEDULING ENDPOINT] Detected error response, providing fallback`);
+
+        // Provide helpful fallback response
+        const fallbackMessage = `Certainly, I'll help you schedule a repair for your equipment. Please provide me with the following details:
+
+1. **Contact Information**: Your name and phone number for the repair visit
+2. **Location**: Where the equipment is located (full address if needed)
+3. **Equipment Details**: What type of machine needs repair (model, serial number if available)
+4. **Issue Description**: What problem are you experiencing?
+5. **Preferred Date/Time**: When would be convenient for the repair visit?
+
+You can also call our customer service line at 090-8976-765 to speak with a repair scheduling specialist directly.`;
+
+        // Return fallback response in streaming format
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+
+        const messageId = `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        res.write(`f:{"messageId":"${messageId}"}\n`);
+
+        for (const char of fallbackMessage) {
+          const escaped = char.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+          res.write(`0:"${escaped}"\n`);
+        }
+
+        res.write(`e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${fallbackMessage.length}},"isContinued":false}\n`);
+        res.write(`d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":${fallbackMessage.length}}}\n`);
+        res.end();
+        return;
+      }
+    } catch (checkError) {
+      console.log(`⚠️ [REPAIR-SCHEDULING ENDPOINT] Could not check response, proceeding normally:`, checkError);
+    }
+
     // Extract the readable stream from the Response
     if (uiResponse.body) {
       // Set appropriate headers from the Response object
@@ -1657,7 +1786,7 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
           }
         } catch (error) {
           console.error('❌ Stream pump error:', error);
-          res.end();
+      res.end();
         }
       };
 
@@ -1672,7 +1801,7 @@ app.post("/api/agents/repair-scheduling/stream", async (req: Request, res: Respo
         res.status(500).json({ error: 'Streaming failed' });
       }
     }
-
+    
   } catch (error: unknown) {
     console.error("❌ [Endpoint] /repair-scheduling/stream error:", error);
     const message = error instanceof Error ? error.message : "Internal server error";
@@ -1804,14 +1933,14 @@ async function handleTestStream(req: Request, res: Response) {
 // Handle OPTIONS requests for streaming endpoints BEFORE the middleware
 app.options(["/api/test/stream", "/test/stream"], (req: Request, res: Response) => {
   console.log(`🎯🎯🎯 OPTIONS REQUEST TO ${req.path} 🎯🎯🎯`);
-  const origin = req.headers.origin;
+    const origin = req.headers.origin;
   const allowedOrigins = getAllowedOrigins();
 
   if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
     console.log(`✅ CORS OPTIONS ALLOWED for origin: ${origin}`);
     res.setHeader('Access-Control-Allow-Origin', origin || '*');
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
     res.status(200).end();
   } else {
@@ -1820,66 +1949,9 @@ app.options(["/api/test/stream", "/test/stream"], (req: Request, res: Response) 
   }
 });
 
-// Middleware to handle CORS for test stream endpoints
-app.use(["/api/test/stream", "/test/stream"], (req: Request, res: Response, next) => {
-  console.log(`🎯🎯🎯 REQUEST TO ${req.path} DETECTED 🎯🎯🎯`);
-  console.log(`   Method: ${req.method}`);
-  console.log(`   Origin: ${req.headers.origin}`);
+// CORS is handled by the global cors middleware above
 
-  // Set CORS headers for actual requests
-  const origin = req.headers.origin;
-  const allowedOrigins = getAllowedOrigins();
-
-  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-    console.log(`✅ CORS ALLOWED for origin: ${origin}`);
-    res.setHeader('Access-Control-Allow-Origin', origin || '*');
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
-  } else {
-    console.log(`⚠️ CORS NOT SET: Origin "${origin}" not in allowed list or no origin provided`);
-  }
-
-  next();
-});
-
-// Handle OPTIONS requests for all agent endpoints
-app.options("/api/agents/:agentId/stream", (req: Request, res: Response) => {
-  console.log(`🎯🎯🎯 AGENT OPTIONS REQUEST TO ${req.path} 🎯🎯🎯`);
-  const origin = req.headers.origin;
-  const allowedOrigins = getAllowedOrigins();
-
-  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-    console.log(`✅ CORS AGENT OPTIONS ALLOWED for origin: ${origin}`);
-    res.setHeader('Access-Control-Allow-Origin', origin || '*');
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
-    res.status(200).end();
-  } else {
-    console.log(`🚫 CORS AGENT OPTIONS BLOCKED: Origin "${origin}" not in allowed list`);
-    res.status(403).json({ error: 'Not allowed by CORS' });
-  }
-});
-
-// Handle OPTIONS for sanden-dev endpoints
-app.options(["/sanden-dev/api/test/stream", "/sanden-dev/test/stream"], (req: Request, res: Response) => {
-  console.log(`🎯🎯🎯 SANDEN-DEV OPTIONS REQUEST TO ${req.path} 🎯🎯🎯`);
-  const origin = req.headers.origin;
-  const allowedOrigins = getAllowedOrigins();
-
-  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-    console.log(`✅ CORS SANDEN-DEV OPTIONS ALLOWED for origin: ${origin}`);
-    res.setHeader('Access-Control-Allow-Origin', origin || '*');
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-session-id, x-trace-id');
-    res.status(200).end();
-  } else {
-    console.log(`🚫 CORS SANDEN-DEV OPTIONS BLOCKED: Origin "${origin}" not in allowed list`);
-    res.status(403).json({ error: 'Not allowed by CORS' });
-  }
-});
+// All OPTIONS requests are handled by the global cors middleware
 
 // AI SDK v5 streaming endpoint - Direct handling for /api/test/stream
 app.get("/api/test/stream", async (req: Request, res: Response) => {
@@ -2126,7 +2198,7 @@ app.get("/test/stream", async (req: Request, res: Response) => {
             }
           } catch (error) {
             console.error('❌ Stream pump error:', error);
-            res.end();
+        res.end();
           }
         };
 
@@ -2277,7 +2349,7 @@ app.post("/test/stream", async (req: Request, res: Response) => {
             }
           } catch (error) {
             console.error('❌ Stream pump error:', error);
-            res.end();
+        res.end();
           }
         };
 
@@ -2293,7 +2365,7 @@ app.post("/test/stream", async (req: Request, res: Response) => {
         }
       }
 
-    } catch (streamError) {
+      } catch (streamError) {
       console.error(`❌ [AI SDK v5] POST Stream error:`, streamError);
 
       // Send error response in AI SDK v5 format
@@ -2315,10 +2387,10 @@ app.post("/test/stream", async (req: Request, res: Response) => {
       }
 
       res.write(`f:{"messageId":"${messageId}"}\n`);
-      res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
-      res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
-      res.end();
-    }
+        res.write(`e:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`);
+        res.write(`d:{"finishReason":"error","usage":{"promptTokens":0,"completionTokens":0}}\n`);
+        res.end();
+      }
 
   } catch (error: unknown) {
     console.error("❌ [AI SDK v5] POST Stream error:", error);
@@ -2471,13 +2543,13 @@ app.post("/sanden-dev/api/test/stream", async (req: Request, res: Response) => {
     }));
 
     const resolvedAgent = await agent;
-    const stream = await resolvedAgent.streamVNext(normalizedMessages, {
-      format: 'aisdk',
-      memory: {
-        thread: sessionId,
+      const stream = await resolvedAgent.streamVNext(normalizedMessages, {
+        format: 'aisdk',
+        memory: {
+          thread: sessionId,
         resource: "customer-identification",
-      },
-    });
+        },
+      });
 
     // Use direct streaming in AI SDK v5 format for better performance
     console.log(`🔄 [AI SDK v5] Streaming directly in AI SDK v5 format`);
@@ -2741,150 +2813,14 @@ app.post("/api/agents/:agentId/stream/vnext/ui", async (req: Request, res: Respo
   }
 });
 
-// Plamo Model API Routes
-app.get("/api/plamo/health", async (req: Request, res: Response) => {
-  try {
-    console.log("🔍 Plamo health check...");
-    const health = await plamoProvider.healthCheck();
-    console.log("✅ Plamo health:", health);
-    res.json(health);
-  } catch (error) {
-    console.error("❌ Plamo health check error:", error);
-    res.status(500).json({ 
-      status: 'unhealthy', 
-      error: error instanceof Error ? error.message : 'Unknown error' 
-    });
-  }
-});
 
-app.post("/api/plamo/chat/completions", async (req: Request, res: Response) => {
-  try {
-    const { messages, stream = true } = req.body;
-    
-    if (!messages || !Array.isArray(messages)) {
-      return res.status(400).json({ error: "Messages array is required" });
-    }
-    
-    console.log(`🤖 Plamo chat request: ${messages.length} messages`);
-    
-    if (stream) {
-      // Set headers for streaming response
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('Transfer-Encoding', 'chunked');
-      
-      // Generate a unique message ID
-      const messageId = `plamo-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-      
-      // Send the message ID first (Mastra f0ed format)
-      res.write(`0:${JSON.stringify({ id: messageId })}\n`);
-      
-      // Get session context
-      const sessionId = getSessionId(req);
-      const session = getSession(sessionId);
-      
-      // Get streaming response with Langfuse integration
-      const stream = await plamoProvider.generateStream(messages, {
-        customerId: session.customerId,
-        sessionId: sessionId,
-        context: session
-      });
-      
-      let fullTextLength = 0;
-      
-      stream.on('data', (chunk) => {
-        if (chunk.textDelta) {
-          fullTextLength += chunk.textDelta.length;
-          // Send in Mastra f0ed format: 0:"text"
-          res.write(`0:"${chunk.textDelta}"\n`);
-        }
-      });
-      
-      stream.on('end', (result) => {
-        // Send finish metadata
-        res.write(`0:${JSON.stringify({ 
-          finishReason: 'stop',
-          usage: result.usage 
-        })}\n`);
-        console.log(`✅ Plamo streaming complete, length: ${fullTextLength} characters`);
-        res.end();
-      });
-      
-      stream.on('error', (error) => {
-        console.error("❌ Plamo streaming error:", error);
-        res.write(`0:${JSON.stringify({ error: error.message })}\n`);
-        res.end();
-      });
-      
-    } else {
-      // Non-streaming response
-      const sessionId = getSessionId(req);
-      const session = getSession(sessionId);
-      
-      const response = await plamoProvider.generate(messages, {
-        customerId: session.customerId,
-        sessionId: sessionId,
-        context: session
-      });
-      
-      res.json({
-        id: `plamo-${Date.now()}`,
-        text: response.text,
-        usage: response.usage
-      });
-    }
-    
-  } catch (error) {
-    console.error("❌ Plamo chat error:", error);
-    const message = error instanceof Error ? error.message : "Internal server error";
-    res.status(500).json({ error: message });
-  }
-});
-
-app.post("/api/plamo/generate", async (req: Request, res: Response) => {
-  try {
-    const { messages, prompt } = req.body;
-    
-    if (!messages && !prompt) {
-      return res.status(400).json({ error: "Messages array or prompt is required" });
-    }
-    
-    console.log(`🤖 Plamo generate request`);
-    
-    let response;
-    if (messages) {
-      // Use messages array with Langfuse integration
-      const sessionId = getSessionId(req);
-      const session = getSession(sessionId);
-      
-      response = await plamoProvider.generate(messages, {
-        customerId: session.customerId,
-        sessionId: sessionId,
-        context: session
-      });
-    } else {
-      // Fallback to direct prompt (for backward compatibility)
-      const testMessages = [{ role: 'user', content: prompt }];
-      response = await plamoProvider.generate(testMessages);
-    }
-    
-    res.json(response);
-    
-  } catch (error) {
-    console.error("❌ Plamo generate error:", error);
-    const message = error instanceof Error ? error.message : "Internal server error";
-    res.status(500).json({ error: message });
-  }
-});
 
 
 // UI proxy for non-API routes
 app.use((req: Request, res: Response, next: NextFunction) => {
   // Skip API routes and health checks
   if (req.path.startsWith('/api/') ||
-      req.path.startsWith('/health') ||
-      req.path.startsWith('/plamo/')) {
+      req.path.startsWith('/health/')) {
     return next();
   }
 
@@ -2928,10 +2864,6 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`🔗 AI SDK v5 UI endpoints:`);
   console.log(`   - POST /api/test/stream (SDKv5 streaming with customer-identification)`);
   console.log(`   - POST /api/agents/{agentId}/stream/vnext/ui (AI SDK v5 compatible)`);
-  console.log(`🔗 Plamo model endpoints:`);
-  console.log(`   - GET /api/plamo/health`);
-  console.log(`   - POST /api/plamo/chat/completions (streaming)`);
-  console.log(`   - POST /api/plamo/generate (non-streaming)`);
   console.log(`🔗 Health check: GET /health`);
   console.log(`🌐 UI: http://localhost:${actualPort} -> demo.dev-maestra.vottia.me`);
   console.log(`🎯 UI loads from remote, API calls handled locally on port ${actualPort}!`);

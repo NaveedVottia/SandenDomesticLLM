@@ -1,0 +1,51 @@
+{
+  "timestamp": "2025-10-08T02:39:10.327Z",
+  "sessionId": "E2E-1759891149531",
+  "traceId": "da1a00a4-238c-4439-ad41-cdc22057478a",
+  "testResults": [
+    {
+      "timestamp": "2025-10-08T02:39:09.553Z",
+      "step": 1,
+      "description": "Customer Data Lookup - セブンイレブン 秋葉原店",
+      "agent": "Domestic-orchestrator",
+      "tool": "lookupCustomerFromDatabase",
+      "prompt": "Find customer data for セブンイレブン 秋葉原店",
+      "data": null,
+      "success": false,
+      "sessionId": "E2E-1759891149531",
+      "error": "No valid response received"
+    },
+    {
+      "timestamp": "2025-10-08T02:39:09.823Z",
+      "step": 2,
+      "description": "Repair History Lookup - CUST004",
+      "agent": "Domestic-repair-history-ticket",
+      "tool": "getCustomerHistory",
+      "prompt": "Find repair history for customer CUST004",
+      "data": null,
+      "success": false,
+      "sessionId": "E2E-1759891149531",
+      "error": "No valid response received"
+    },
+    {
+      "timestamp": "2025-10-08T02:39:10.064Z",
+      "step": 3,
+      "description": "New Repair Booking Creation - September 18th, 6pm",
+      "agent": "Domestic-repair-agent",
+      "tool": "createRepairTool",
+      "prompt": "Create a new repair booking for September 18th, 6pm visit for セブンイレブン 秋葉原店, automatic vending machine maintenance needed. Repair ID: REP1759891150064",
+      "data": null,
+      "success": false,
+      "sessionId": "E2E-1759891149531",
+      "error": "No valid response received"
+    }
+  ],
+  "summary": {
+    "totalSteps": 3,
+    "successfulSteps": 0,
+    "failedSteps": 3,
+    "totalTime": 0.796
+  },
+  "uiUrl": "https://demo.dev-maestra.vottia.me/sanden-dev",
+  "langfuseUrl": "https://langfuse.demo.dev-maestra.vottia.me/traces/da1a00a4-238c-4439-ad41-cdc22057478a"
+}

@@ -1,0 +1,105 @@
+{
+  "timestamp": "2025-10-08T02:39:10.328Z",
+  "sessionId": "E2E-1759891149531",
+  "traceId": "da1a00a4-238c-4439-ad41-cdc22057478a",
+  "toolLog": [
+    {
+      "timestamp": "2025-10-08T02:39:09.553Z",
+      "tool": "lookupCustomerFromDatabase",
+      "agent": "Domestic-orchestrator",
+      "step": 1,
+      "success": true,
+      "sessionId": "E2E-1759891149531"
+    },
+    {
+      "timestamp": "2025-10-08T02:39:09.822Z",
+      "tool": "google_sheets_lookup_spreadsheet_rows_advanced",
+      "agent": "Domestic-orchestrator",
+      "prompt": "Find customer data for セブンイレブン 秋葉原店",
+      "params": {
+        "instructions": "Find customer data for セブンイレブン 秋葉原店",
+        "lookup_key": "会社名",
+        "lookup_value": "セブンイレブン 秋葉原店"
+      },
+      "error": "No valid response received",
+      "success": false,
+      "sessionId": "E2E-1759891149531"
+    },
+    {
+      "timestamp": "2025-10-08T02:39:09.823Z",
+      "tool": "getCustomerHistory",
+      "agent": "Domestic-repair-history-ticket",
+      "step": 2,
+      "success": true,
+      "sessionId": "E2E-1759891149531"
+    },
+    {
+      "timestamp": "2025-10-08T02:39:10.064Z",
+      "tool": "google_sheets_lookup_spreadsheet_rows_advanced",
+      "agent": "Domestic-repair-history-ticket",
+      "prompt": "Find repair history for customer CUST004",
+      "params": {
+        "instructions": "Find repair history for customer CUST004",
+        "lookup_key": "顧客ID",
+        "lookup_value": "CUST004"
+      },
+      "error": "No valid response received",
+      "success": false,
+      "sessionId": "E2E-1759891149531"
+    },
+    {
+      "timestamp": "2025-10-08T02:39:10.064Z",
+      "tool": "createRepairTool",
+      "agent": "Domestic-repair-agent",
+      "step": 3,
+      "success": true,
+      "sessionId": "E2E-1759891149531"
+    },
+    {
+      "timestamp": "2025-10-08T02:39:10.325Z",
+      "tool": "google_sheets_create_spreadsheet_row",
+      "agent": "Domestic-repair-agent",
+      "prompt": "Create a new repair booking for September 18th, 6pm visit for セブンイレブン 秋葉原店, automatic vending machine maintenance needed. Repair ID: REP1759891150064",
+      "params": {
+        "instructions": "Create a new repair booking for September 18th, 6pm visit for セブンイレブン 秋葉原店, automatic vending machine maintenance needed. Repair ID: REP1759891150064"
+      },
+      "error": "No valid response received",
+      "success": false,
+      "sessionId": "E2E-1759891149531"
+    }
+  ],
+  "toolStats": {
+    "lookupCustomerFromDatabase": {
+      "total": 1,
+      "successful": 1,
+      "failed": 0,
+      "successRate": "100.00"
+    },
+    "google_sheets_lookup_spreadsheet_rows_advanced": {
+      "total": 2,
+      "successful": 0,
+      "failed": 2,
+      "successRate": "0.00"
+    },
+    "getCustomerHistory": {
+      "total": 1,
+      "successful": 1,
+      "failed": 0,
+      "successRate": "100.00"
+    },
+    "createRepairTool": {
+      "total": 1,
+      "successful": 1,
+      "failed": 0,
+      "successRate": "100.00"
+    },
+    "google_sheets_create_spreadsheet_row": {
+      "total": 1,
+      "successful": 0,
+      "failed": 1,
+      "successRate": "0.00"
+    }
+  },
+  "uiUrl": "https://demo.dev-maestra.vottia.me/sanden-dev",
+  "langfuseUrl": "https://langfuse.demo.dev-maestra.vottia.me/traces/da1a00a4-238c-4439-ad41-cdc22057478a"
+}

@@ -1,0 +1,15 @@
+{
+  "timestamp": "2025-10-08T02:39:10.327Z",
+  "sessionId": "E2E-1759891149531",
+  "traceId": "da1a00a4-238c-4439-ad41-cdc22057478a",
+  "records": {
+    "customerLookup": null,
+    "repairHistory": null,
+    "newBooking": null,
+    "logEntry": null,
+    "dataVerification": null
+  },
+  "conversationLog": [],
+  "uiUrl": "https://demo.dev-maestra.vottia.me/sanden-dev",
+  "langfuseUrl": "https://langfuse.demo.dev-maestra.vottia.me/traces/da1a00a4-238c-4439-ad41-cdc22057478a"
+}

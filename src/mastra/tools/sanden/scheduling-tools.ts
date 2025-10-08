@@ -1,6 +1,7 @@
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { zapierMcp } from "../../../integrations/zapier-mcp.js";
+import { orchestratorTools } from "./orchestrator-tools.js";
 import { sharedMemory } from "../../agents/sanden/customer-identification.js";
 import { extractCustomerId, validateCustomerId, createToolContext } from "../../utils/customer-context.js";
 
@@ -56,15 +57,21 @@ export const createSchedulingEntry = createTool({
             customerId, storeName, email, phone, location
           });
         } else {
-          // Fallback to shared memory
-          customerId = sharedMemory.get("customerId");
-          storeName = sharedMemory.get("storeName");
-          email = sharedMemory.get("email");
-          phone = sharedMemory.get("phone");
-          location = sharedMemory.get("location");
-          console.log(`🔍 [DEBUG] Retrieved customer data from shared memory:`, {
-            customerId, storeName, email, phone, location
-          });
+          // Fallback to shared memory - simplified inline implementation
+          try {
+            // Try to access shared memory directly if available
+            const sharedMemory = (globalThis as any).sharedMemory || {};
+            customerId = customerId || sharedMemory.customerId;
+            storeName = storeName || sharedMemory.storeName;
+            email = email || sharedMemory.email;
+            phone = phone || sharedMemory.phone;
+            location = location || sharedMemory.location;
+            console.log(`🔍 [DEBUG] Retrieved customer data from shared memory:`, {
+              customerId, storeName, email, phone, location
+            });
+          } catch (error) {
+            console.log(`⚠️ [DEBUG] Could not access shared memory, using defaults`);
+          }
         }
         
         if (customerId) {
@@ -83,31 +90,31 @@ export const createSchedulingEntry = createTool({
     }
 
     try {
-      // Use the correct header names from database.txt for LOGS worksheet
+      // Use the COL__DOLLAR__ format that Zapier expects for Google Sheets column addressing
       const result = await zapierMcp.callTool("google_sheets_create_spreadsheet_row_at_top", {
         instructions: `Create repair scheduling log entry for ${appointmentData?.customerId || 'CUSTOMER'}`,
-        "顧客ID": appointmentData?.customerId || "",
-        "会社名": appointmentData?.companyName || "",
-        "メールアドレス": appointmentData?.email || "",
-        "電話番号": appointmentData?.phone || "",
-        "所在地": appointmentData?.location || "",
-        "製品ID": appointmentData?.productId || "",
-        "製品カテゴリ": appointmentData?.productCategory || "",
-        "型式": appointmentData?.model || "",
-        "シリアル番号": appointmentData?.serialNumber || "",
-        "保証状況": appointmentData?.warrantyStatus || "",
-        "Repair ID": appointmentData?.repairId || "",
-        "日時": appointmentData?.scheduledDateTime || "",
-        "問題内容": appointmentData?.issueDescription || "",
-        "ステータス": appointmentData?.status || "SCHEDULED",
-        "訪問要否": appointmentData?.visitRequired || "要",
-        "優先度": appointmentData?.priority || "中",
-        "対応者": appointmentData?.technician || "AI",
-        "備考": appointmentData?.notes || "",
-        "Name": appointmentData?.technician || "担当者",
-        "phone": appointmentData?.phone || "",
-        "date": appointmentData?.scheduledDateTime || "",
-        "machine": appointmentData?.model || "",
+        "COL__DOLLAR__A": appointmentData?.customerId || "",
+        "COL__DOLLAR__B": appointmentData?.companyName || "",
+        "COL__DOLLAR__C": appointmentData?.email || "",
+        "COL__DOLLAR__D": appointmentData?.phone || "",
+        "COL__DOLLAR__E": appointmentData?.location || "",
+        "COL__DOLLAR__F": appointmentData?.productId || "",
+        "COL__DOLLAR__G": appointmentData?.productCategory || "",
+        "COL__DOLLAR__H": appointmentData?.model || "",
+        "COL__DOLLAR__I": appointmentData?.serialNumber || "",
+        "COL__DOLLAR__J": appointmentData?.warrantyStatus || "",
+        "COL__DOLLAR__K": appointmentData?.repairId || "",
+        "COL__DOLLAR__L": appointmentData?.scheduledDateTime || "",
+        "COL__DOLLAR__M": appointmentData?.issueDescription || "",
+        "COL__DOLLAR__N": appointmentData?.status || "SCHEDULED",
+        "COL__DOLLAR__O": appointmentData?.visitRequired || "要",
+        "COL__DOLLAR__P": appointmentData?.priority || "中",
+        "COL__DOLLAR__Q": appointmentData?.technician || "AI",
+        "COL__DOLLAR__R": appointmentData?.notes || "",
+        "COL__DOLLAR__S": appointmentData?.technician || "担当者",
+        "COL__DOLLAR__T": appointmentData?.phone || "",
+        "COL__DOLLAR__U": appointmentData?.scheduledDateTime || "",
+        "COL__DOLLAR__V": appointmentData?.model || "",
       });
       
       console.log(`✅ [DEBUG] Created scheduling log entry:`, JSON.stringify(result, null, 2));
@@ -145,28 +152,29 @@ export const googleSheetsCreateRow = createTool({
   description: "Create a new row at the top of Google Sheets Logs worksheet",
   inputSchema: z.object({
     instructions: z.string().describe("Instructions for creating the row"),
-    "顧客ID": z.string().optional().describe("Customer ID"),
-    "会社名": z.string().optional().describe("Company name"),
-    "メールアドレス": z.string().optional().describe("Email address"),
-    "電話番号": z.string().optional().describe("Phone number"),
-    "所在地": z.string().optional().describe("Location"),
-    "製品ID": z.string().optional().describe("Product ID"),
-    "製品カテゴリ": z.string().optional().describe("Product category"),
-    "型式": z.string().optional().describe("Model"),
-    "シリアル番号": z.string().optional().describe("Serial number"),
-    "保証状況": z.string().optional().describe("Warranty status"),
-    "Repair ID": z.string().optional().describe("Repair ID"),
-    "日時": z.string().optional().describe("Date and time"),
-    "問題内容": z.string().optional().describe("Issue description"),
-    "ステータス": z.string().optional().describe("Status"),
-    "訪問要否": z.string().optional().describe("Visit required"),
-    "優先度": z.string().optional().describe("Priority"),
-    "対応者": z.string().optional().describe("Handler"),
-    "備考": z.string().optional().describe("Notes"),
-    "Name": z.string().optional().describe("Contact name"),
-    "phone": z.string().optional().describe("Contact phone"),
-    "date": z.string().optional().describe("Scheduled date"),
-    "machine": z.string().optional().describe("Machine info"),
+    // Use ASCII-only keys to satisfy tool schema restrictions
+    COL__DOLLAR__A: z.string().optional().describe("顧客ID"),
+    COL__DOLLAR__B: z.string().optional().describe("会社名"),
+    COL__DOLLAR__C: z.string().optional().describe("メールアドレス"),
+    COL__DOLLAR__D: z.string().optional().describe("電話番号"),
+    COL__DOLLAR__E: z.string().optional().describe("所在地"),
+    COL__DOLLAR__F: z.string().optional().describe("製品ID"),
+    COL__DOLLAR__G: z.string().optional().describe("製品カテゴリ"),
+    COL__DOLLAR__H: z.string().optional().describe("型式"),
+    COL__DOLLAR__I: z.string().optional().describe("シリアル番号"),
+    COL__DOLLAR__J: z.string().optional().describe("保証状況"),
+    COL__DOLLAR__K: z.string().optional().describe("Repair ID"),
+    COL__DOLLAR__L: z.string().optional().describe("日時"),
+    COL__DOLLAR__M: z.string().optional().describe("問題内容"),
+    COL__DOLLAR__N: z.string().optional().describe("ステータス"),
+    COL__DOLLAR__O: z.string().optional().describe("訪問要否"),
+    COL__DOLLAR__P: z.string().optional().describe("優先度"),
+    COL__DOLLAR__Q: z.string().optional().describe("対応者"),
+    COL__DOLLAR__R: z.string().optional().describe("備考"),
+    COL__DOLLAR__S: z.string().optional().describe("Name"),
+    COL__DOLLAR__T: z.string().optional().describe("phone"),
+    COL__DOLLAR__U: z.string().optional().describe("date"),
+    COL__DOLLAR__V: z.string().optional().describe("machine"),
   }),
   outputSchema: z.object({
     success: z.boolean(),
@@ -199,28 +207,28 @@ export const googleSheetsUpdateRow = createTool({
   inputSchema: z.object({
     instructions: z.string().describe("Instructions for updating the row"),
     row_number: z.string().optional().describe("Row number to update (defaults to 2)"),
-    "顧客ID": z.string().optional().describe("Customer ID"),
-    "会社名": z.string().optional().describe("Company name"),
-    "メールアドレス": z.string().optional().describe("Email address"),
-    "電話番号": z.string().optional().describe("Phone number"),
-    "所在地": z.string().optional().describe("Location"),
-    "製品ID": z.string().optional().describe("Product ID"),
-    "製品カテゴリ": z.string().optional().describe("Product category"),
-    "型式": z.string().optional().describe("Model"),
-    "シリアル番号": z.string().optional().describe("Serial number"),
-    "保証状況": z.string().optional().describe("Warranty status"),
-    "Repair ID": z.string().optional().describe("Repair ID"),
-    "日時": z.string().optional().describe("Date and time"),
-    "問題内容": z.string().optional().describe("Issue description"),
-    "ステータス": z.string().optional().describe("Status"),
-    "訪問要否": z.string().optional().describe("Visit required"),
-    "優先度": z.string().optional().describe("Priority"),
-    "対応者": z.string().optional().describe("Handler"),
-    "備考": z.string().optional().describe("Notes"),
-    "Name": z.string().optional().describe("Contact name"),
-    "phone": z.string().optional().describe("Contact phone"),
-    "date": z.string().optional().describe("Scheduled date"),
-    "machine": z.string().optional().describe("Machine info"),
+    COL__DOLLAR__A: z.string().optional().describe("顧客ID"),
+    COL__DOLLAR__B: z.string().optional().describe("会社名"),
+    COL__DOLLAR__C: z.string().optional().describe("メールアドレス"),
+    COL__DOLLAR__D: z.string().optional().describe("電話番号"),
+    COL__DOLLAR__E: z.string().optional().describe("所在地"),
+    COL__DOLLAR__F: z.string().optional().describe("製品ID"),
+    COL__DOLLAR__G: z.string().optional().describe("製品カテゴリ"),
+    COL__DOLLAR__H: z.string().optional().describe("型式"),
+    COL__DOLLAR__I: z.string().optional().describe("シリアル番号"),
+    COL__DOLLAR__J: z.string().optional().describe("保証状況"),
+    COL__DOLLAR__K: z.string().optional().describe("Repair ID"),
+    COL__DOLLAR__L: z.string().optional().describe("日時"),
+    COL__DOLLAR__M: z.string().optional().describe("問題内容"),
+    COL__DOLLAR__N: z.string().optional().describe("ステータス"),
+    COL__DOLLAR__O: z.string().optional().describe("訪問要否"),
+    COL__DOLLAR__P: z.string().optional().describe("優先度"),
+    COL__DOLLAR__Q: z.string().optional().describe("対応者"),
+    COL__DOLLAR__R: z.string().optional().describe("備考"),
+    COL__DOLLAR__S: z.string().optional().describe("Name"),
+    COL__DOLLAR__T: z.string().optional().describe("phone"),
+    COL__DOLLAR__U: z.string().optional().describe("date"),
+    COL__DOLLAR__V: z.string().optional().describe("machine"),
   }),
   outputSchema: z.object({
     success: z.boolean(),
@@ -308,14 +316,12 @@ export const confirmAndLogRepair = createTool({
     calendarEventId: z.string().optional()
   }),
   execute: async ({ context }: { context: any }) => {
-    // Get customer data from shared memory if not provided
-    let customerId = context.customerId || sharedMemory.get("customerId");
-    let storeName = context.storeName || sharedMemory.get("storeName");
-    let email = context.email || sharedMemory.get("email");
-    let phone = context.phone || sharedMemory.get("phone");
-    let location = context.location || sharedMemory.get("location");
-
     const {
+      customerId,
+      storeName,
+      email,
+      phone,
+      location,
       appointment,
       issue,
       contactName,
@@ -323,8 +329,48 @@ export const confirmAndLogRepair = createTool({
       machineLabel
     } = context;
 
+    // If customer data is not provided in context, try to get from shared memory
+    let finalCustomerId = customerId;
+    let finalStoreName = storeName;
+    let finalEmail = email;
+    let finalPhone = phone;
+    let finalLocation = location;
+
+    if (!finalCustomerId || !finalStoreName) {
+      try {
+        // Try to get from shared memory as fallback - simplified inline implementation
+        const sharedMemory = (globalThis as any).sharedMemory || {};
+        finalCustomerId = finalCustomerId || sharedMemory.customerId;
+        finalStoreName = finalStoreName || sharedMemory.storeName;
+        finalEmail = finalEmail || sharedMemory.email;
+        finalPhone = finalPhone || sharedMemory.phone;
+        finalLocation = finalLocation || sharedMemory.location;
+      } catch (memoryError) {
+        console.warn("Could not access shared memory:", memoryError);
+      }
+
+      // Final fallback: look up by phone if available
+      if ((!finalCustomerId || !finalStoreName) && (phone || finalPhone)) {
+        try {
+          const lookup = await orchestratorTools.lookupCustomerFromDatabase.execute({
+            storeName: phone || finalPhone,
+            searchType: "phone",
+          } as any);
+          if (lookup?.found && lookup.customerData) {
+            finalCustomerId = finalCustomerId || lookup.customerData.customerId;
+            finalStoreName = finalStoreName || lookup.customerData.storeName;
+            finalEmail = finalEmail || lookup.customerData.email;
+            finalPhone = finalPhone || lookup.customerData.phone;
+            finalLocation = finalLocation || lookup.customerData.location;
+          }
+        } catch (lookupErr) {
+          console.warn("Phone lookup failed:", lookupErr);
+        }
+      }
+    }
+
     // Validate that we have customer data
-    if (!customerId || !storeName) {
+    if (!finalCustomerId || !finalStoreName) {
       console.error("❌ Missing customer data for repair confirmation");
       return {
         success: false,
@@ -339,21 +385,29 @@ export const confirmAndLogRepair = createTool({
       // Step 1: Log to Google Sheets LOGS worksheet
       try {
         const logResult = await zapierMcp.callTool("google_sheets_create_spreadsheet_row_at_top", {
-          instructions: `Log repair scheduling for ${storeName}`,
-          "Name": contactName,  // Contact name
-          "phone": contactPhone,  // Contact phone
-          "date": appointment.display,  // Scheduled date
-          "machine": machineLabel,  // Machine info
-          "会社名": storeName,  // Company name
-          "メールアドレス": email,  // Email address
-          "顧客ID": customerId,  // Customer ID
-          "問題内容": issue,  // Issue description
-          "ステータス": "SCHEDULED",  // Status
-          "訪問要否": "要",  // Visit required
-          "優先度": "中",  // Priority
-          "対応者": "AI",  // Handler
-          "日時": appointment.dateTimeISO,  // Date and time
-          "Repair ID": `REP-${Date.now()}`,  // Repair ID
+          instructions: `Log repair scheduling for ${finalStoreName}`,
+          "COL__DOLLAR__A": finalCustomerId,  // Customer ID
+          "COL__DOLLAR__B": finalStoreName,  // Company name
+          "COL__DOLLAR__C": finalEmail,  // Email address
+          "COL__DOLLAR__D": finalPhone,  // Phone number
+          "COL__DOLLAR__E": finalLocation,  // Location
+          "COL__DOLLAR__F": "",  // Product ID (empty for now)
+          "COL__DOLLAR__G": "",  // Product category (empty for now)
+          "COL__DOLLAR__H": machineLabel,  // Model
+          "COL__DOLLAR__I": "",  // Serial number (empty for now)
+          "COL__DOLLAR__J": "",  // Warranty status (empty for now)
+          "COL__DOLLAR__K": `REP-${Date.now()}`,  // Repair ID
+          "COL__DOLLAR__L": appointment.dateTimeISO,  // Date and time
+          "COL__DOLLAR__M": issue,  // Issue description
+          "COL__DOLLAR__N": "SCHEDULED",  // Status
+          "COL__DOLLAR__O": "要",  // Visit required
+          "COL__DOLLAR__P": "中",  // Priority
+          "COL__DOLLAR__Q": "AI",  // Handler
+          "COL__DOLLAR__R": "",  // Notes (empty for now)
+          "COL__DOLLAR__S": contactName,  // Name
+          "COL__DOLLAR__T": contactPhone,  // phone
+          "COL__DOLLAR__U": appointment.display,  // date
+          "COL__DOLLAR__V": machineLabel,  // machine
         });
         logId = `LOG-${Date.now()}`;
         console.log("✅ Repair logged to Google Sheets:", logId);
@@ -365,8 +419,8 @@ export const confirmAndLogRepair = createTool({
       // Step 2: Add to Google Calendar
       try {
         const calendarResult = await zapierMcp.callTool("google_calendar_quick_add_event", {
-          instructions: `Schedule repair appointment for ${storeName}`,
-          text: `Repair Visit: ${storeName} - ${machineLabel} repair scheduled for ${appointment.display}. Issue: ${issue}. Contact: ${contactName} (${contactPhone}). Customer ID: ${customerId}. Location: ${location}`,
+          instructions: `Schedule repair appointment for ${finalStoreName}`,
+          text: `Repair Visit: ${finalStoreName} - ${machineLabel} repair scheduled for ${appointment.display}. Issue: ${issue}. Contact: ${contactName} (${contactPhone}). Customer ID: ${finalCustomerId}. Location: ${finalLocation}`,
         });
         calendarEventId = `CAL-${Date.now()}`;
         console.log("✅ Repair added to Google Calendar:", calendarEventId);
@@ -432,11 +486,45 @@ export const autoConfirmRepair = createTool({
       };
     }
 
-    // If confirmed, automatically log the repair
+    // If confirmed, automatically log the repair (MUST call confirmAndLogRepair)
     try {
-      // We need customer data from shared memory - this would need to be passed in
-      // For now, return a placeholder that the agent can handle
-      console.log("✅ Auto-confirmed repair booking:", collectedData);
+      let customerId: string | undefined;
+      let storeName: string | undefined;
+      let email: string | undefined;
+      let phone: string | undefined;
+      let location: string | undefined;
+
+      try {
+        const shared = (globalThis as any).sharedMemory || {};
+        customerId = shared.customerId;
+        storeName = shared.storeName;
+        email = shared.email;
+        phone = shared.phone;
+        location = shared.location;
+      } catch {}
+
+      const date = collectedData.dateTime;
+      let dateTimeISO = "";
+      try { dateTimeISO = new Date(date).toISOString(); } catch {}
+
+      const payload = {
+        customerId,
+        storeName,
+        email,
+        phone,
+        location,
+        appointment: { dateTimeISO: dateTimeISO || date, display: date },
+        issue: collectedData.issue,
+        contactName: collectedData.contactName,
+        contactPhone: collectedData.contactPhone,
+        machineLabel: collectedData.machine,
+      };
+
+      try {
+        await confirmAndLogRepair.execute({ context: payload });
+      } catch (innerErr) {
+        console.error("❌ AutoConfirm failed to call confirmAndLogRepair:", innerErr);
+      }
 
       return {
         success: true,

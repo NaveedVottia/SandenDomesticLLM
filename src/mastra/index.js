@@ -13,10 +13,10 @@ console.log("LANGFUSE_HOST:", process.env.LANGFUSE_HOST ? "✅ Set" : "❌ Missi
 console.log("LANGFUSE_PUBLIC_KEY:", process.env.LANGFUSE_PUBLIC_KEY ? "✅ Set" : "❌ Missing");
 console.log("LANGFUSE_SECRET_KEY:", process.env.LANGFUSE_SECRET_KEY ? "✅ Set" : "❌ Missing");
 // Import all agents
-import { routingAgentCustomerIdentification } from "./agents/sanden/customer-identification";
-import { repairAgentProductSelection } from "./agents/sanden/product-selection";
-import { repairQaAgentIssueAnalysis } from "./agents/sanden/issue-analysis";
-import { repairVisitConfirmationAgent } from "./agents/sanden/visit-confirmation";
+import { routingAgentCustomerIdentification } from "./agents/sanden/customer-identification.ts";
+import { repairAgentProductSelection } from "./agents/sanden/product-selection.ts";
+import { repairQaAgentIssueAnalysis } from "./agents/sanden/issue-analysis.ts";
+import { repairSchedulingAgent } from "./agents/sanden/scheduling.ts";
 import { setMastraInstance } from "./tools/sanden/orchestrator-tools.js";
 // Create agents asynchronously
 async function createMastraInstance() {
@@ -28,7 +28,7 @@ async function createMastraInstance() {
             // Sub-agents (accessed via delegateTo tool)
             "repair-agent": repairAgentProductSelection,
             "repair-history-ticket": repairQaAgentIssueAnalysis,
-            "repair-scheduling": repairVisitConfirmationAgent,
+            "repair-scheduling": repairSchedulingAgent,
         },
         storage: new LibSQLStore({
             url: process.env.DATABASE_URL || ":memory:",

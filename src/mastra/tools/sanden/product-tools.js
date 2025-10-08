@@ -162,10 +162,22 @@ export const hybridGetProductsByCustomerIdTool = createTool({
                     warrantyStatus: row["COL$F"] || row["保証状況"]
                 }));
                 console.log(`✅ [DEBUG] Formatted products:`, JSON.stringify(products, null, 2));
+                // Build formatted message with bullet lines to match menu rendering
+                let formatted = "";
+                if (products.length > 0) {
+                    formatted = `**${customerId}の登録製品 (${products.length}件)**\n\n`;
+                    products.forEach((p) => {
+                        formatted += `- 製品ID: ${p.productId}\n`;
+                        formatted += `- 製品カテゴリ: ${p.productCategory}\n`;
+                        formatted += `- 型式: ${p.model}\n`;
+                        formatted += `- シリアル番号: ${p.serialNumber}\n`;
+                        formatted += `- 保証状況: ${p.warrantyStatus ?? "-"}\n\n`;
+                    });
+                }
                 return {
                     success: true,
                     data: products,
-                    message: `顧客ID ${customerId} の製品情報を取得しました。`,
+                    message: formatted || `顧客ID ${customerId} の製品情報を取得しました。`,
                 };
             }
             else {

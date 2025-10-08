@@ -302,14 +302,18 @@ export const directRepairHistory = createTool({
       let formattedHistory = "";
       if (items.length > 0) {
         formattedHistory = `**${customerId}の修理履歴 (${items.length}件)**\n\n`;
-        items.forEach((it: any, idx: number) => {
-          formattedHistory += `修理ID: ${it.repairId}\n`;
-          formattedHistory += `日時: ${it.date}\n`;
-          formattedHistory += `問題: ${it.issue}\n`;
-          formattedHistory += `状態: ${it.status}\n`;
-          formattedHistory += `優先度: ${it.priority}\n`;
-          formattedHistory += `担当者: ${it.handler}\n`;
-          formattedHistory += `現場訪問必要: ${it.visitRequired}\n\n`;
+        items.forEach((it: any) => {
+          const priority = String(it.priority || "");
+          const isHigh = /高|High|緊急|Emergency/i.test(priority);
+          const alert = isHigh ? "🚨" : "";
+          // Bullet list lines to match menu rendering
+          formattedHistory += `- ${alert}修理ID: ${it.repairId}\n`;
+          formattedHistory += `- 日時: ${it.date}\n`;
+          formattedHistory += `- 問題: ${it.issue}\n`;
+          formattedHistory += `- 状態: ${it.status}\n`;
+          formattedHistory += `- 優先度: ${priority || "-"}\n`;
+          formattedHistory += `- 担当者: ${it.handler}\n`;
+          formattedHistory += `- 現場訪問必要: ${it.visitRequired}\n\n`;
         });
       } else {
         formattedHistory = `このお客様の修理履歴は見つかりませんでした。`;

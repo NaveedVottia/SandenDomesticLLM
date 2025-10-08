@@ -1,6 +1,7 @@
 import { Pool, PoolConfig } from 'pg';
 import { execSync } from 'child_process';
 import { CloudWatchMetricsPublisher } from './cloudwatch-metrics.js';
+import { Signer } from '@aws-sdk/rds-signer';
 
 // Enhanced error types for better error handling
 export class DatabaseError extends Error {
@@ -319,11 +320,66 @@ export class AuroraDSQLConnection {
   }
 
   /**
-   * Generate a fresh IAM authentication token for Aurora DSQL using AWS CLI
+   * Generate a fresh IAM authentication token for Aurora DSQL using RDS Signer
+   */
+  private async generateTokenViaSDK(): Promise<string> {
+    try {
+      logger.info('Generating new Aurora DSQL authentication token via RDS Signer', {
+        clusterEndpoint: this.config.clusterEndpoint,
+        region: this.config.region
+      });
+
+      // Use server.env credentials directly (they are for the Aurora DSQL account)
+      const credentials: any = {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
+      };
+
+      logger.info('Using server.env credentials for Aurora DSQL authentication', {
+        hasAccessKey: !!credentials.accessKeyId,
+        hasSecretKey: !!credentials.secretAccessKey,
+        region: this.config.region
+      });
+
+      // Create RDS signer for Aurora DSQL with appropriate credentials
+      const signer = new Signer({
+        region: this.config.region,
+        hostname: this.config.clusterEndpoint,
+        port: 5432,
+        username: this.config.user || 'admin',
+        credentials: credentials
+      });
+
+      // Generate IAM auth token for Aurora DSQL
+      const token = await signer.getAuthToken();
+
+      // Set token expiry (tokens are valid for 15 minutes)
+      this.tokenExpiry = new Date(Date.now() + 15 * 60 * 1000);
+      this.connectionMetrics.tokenRefreshes++;
+
+      logger.info('Aurora DSQL token generated successfully via RDS Signer', {
+        tokenLength: token.length,
+        expiresAt: this.tokenExpiry.toISOString()
+      });
+
+      return token;
+    } catch (error) {
+      logger.warn('RDS Signer token generation failed, trying CLI fallback', {
+        error: (error as Error).message
+      });
+
+      // Fallback to CLI method if SDK fails
+      return this.generateTokenViaCLI();
+    }
+  }
+
+
+  /**
+   * Generate a fresh IAM authentication token for Aurora DSQL using AWS CLI (fallback)
    */
   private async generateTokenViaCLI(): Promise<string> {
     try {
-      logger.info('Generating new Aurora DSQL authentication token', {
+      logger.info('Generating new Aurora DSQL authentication token via CLI', {
         clusterEndpoint: this.config.clusterEndpoint,
         region: this.config.region
       });
@@ -337,7 +393,7 @@ export class AuroraDSQLConnection {
       this.tokenExpiry = new Date(Date.now() + 15 * 60 * 1000);
       this.connectionMetrics.tokenRefreshes++;
 
-      logger.info('Aurora DSQL token generated successfully', {
+      logger.info('Aurora DSQL token generated successfully via CLI', {
         tokenLength: token.length,
         expiresAt: this.tokenExpiry.toISOString()
       });
@@ -376,7 +432,7 @@ export class AuroraDSQLConnection {
         await this.pool.end();
       }
 
-      const token = await this.generateTokenViaCLI();
+      const token = await this.generateTokenViaSDK();
 
       const poolConfig: PoolConfig = {
         host: this.config.clusterEndpoint,
@@ -496,18 +552,36 @@ export class AuroraDSQLConnection {
           });
 
           try {
-            this.tokenExpiry = null; // Force token refresh
-            const freshPool = await this.getPool();
-            const freshClient = await freshPool.connect();
+            // Force token refresh by calling SDK method directly
+            const freshToken = await this.generateTokenViaSDK();
+
+            // Create a temporary pool just for this retry
+            const tempPool = new Pool({
+              host: this.config.clusterEndpoint,
+              port: 5432,
+              user: this.config.user || 'admin',
+              password: freshToken,
+              database: this.config.database || 'postgres',
+              ssl: {
+                rejectUnauthorized: false, // Aurora DSQL uses self-signed certificates
+              },
+              max: 1, // Only need one connection for retry
+              idleTimeoutMillis: 5000, // Short timeout
+              connectionTimeoutMillis: 10000,
+            });
+
+            const freshClient = await tempPool.connect();
 
             try {
               const result = await freshClient.query(text, params);
               logger.info('Query succeeded after token refresh');
               this.recordSuccess();
               freshClient.release();
+              tempPool.end(); // Clean up temporary pool
               return result;
             } finally {
               freshClient.release();
+              tempPool.end(); // Clean up temporary pool
             }
           } catch (refreshError) {
             logger.error('Query failed even after token refresh', refreshError as Error, {

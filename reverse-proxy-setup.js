@@ -21,15 +21,16 @@ app.get("/health", (req, res) => {
   });
 });
 
-// Proxy API calls to your deployed server
-app.use('/api', createProxyMiddleware({
-  target: 'http://localhost:80', // Your deployed server IP
+// Proxy API calls to your deployed server (both /api and /sanden-dev/api)
+app.use(['/api', '/sanden-dev/api'], createProxyMiddleware({
+  target: 'https://mastra.demo.dev-maestra.vottia.me', // Production API server
   changeOrigin: true,
-  pathRewrite: {
-    '^/api': '/api'  // Keep the /api prefix
-  },
+  timeout: 30000,
+  proxyTimeout: 30000,
   onProxyReq: (proxyReq, req, res) => {
-    console.log(`🔄 Proxying API ${req.method} ${req.url} to 52.199.226.109:80${req.url}`);
+    // Remove accept-encoding to avoid compression issues
+    proxyReq.removeHeader('accept-encoding');
+    console.log(`🔄 Proxying API ${req.method} ${req.url} to mastra.demo.dev-maestra.vottia.me${req.url}`);
   },
   onProxyRes: (proxyRes, req, res) => {
     console.log(`✅ API Response: ${proxyRes.statusCode} for ${req.url}`);

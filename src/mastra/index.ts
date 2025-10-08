@@ -1,6 +1,7 @@
 import { Mastra } from "@mastra/core/mastra";
 import { PinoLogger } from "@mastra/loggers";
 import { LibSQLStore } from "@mastra/libsql";
+import { LangfuseExporter } from "langfuse-vercel";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -37,6 +38,7 @@ import { routingAgentCustomerIdentification } from "./agents/sanden/customer-ide
 import { repairAgentProductSelection } from "./agents/sanden/product-selection.js";
 import { repairQaAgentIssueAnalysis } from "./agents/sanden/issue-analysis.js";
 import { repairSchedulingAgent } from "./agents/sanden/scheduling.js";
+import { setMastraInstance } from "./tools/sanden/orchestrator-tools.js";
 
 // Create agents asynchronously
 async function createMastraInstance() {
@@ -51,15 +53,18 @@ async function createMastraInstance() {
       "repair-history-ticket": repairQaAgentIssueAnalysis,
       "repair-scheduling": repairSchedulingAgent,
     },
-    
+
     storage: new LibSQLStore({
       url: MASTRA_STORAGE_URL,
     }),
-    
+
     logger: new PinoLogger({
       name: "Sanden Repair System",
       level: "info",
     }),
+
+    // Disable built-in telemetry - we'll implement manual Langfuse tracing
+    // for full conversation tracking at the server level
   });
 
   console.log("✅ Mastra instance created with 4 agents");
@@ -83,6 +88,9 @@ async function createMastraInstance() {
       console.log(`❌ Agent '${id}' NOT found via getAgentById`);
     }
   }
+
+  // Expose Mastra instance to orchestrator tools (delegateTo, etc.)
+  setMastraInstance(mastra);
 
   return mastra;
 }

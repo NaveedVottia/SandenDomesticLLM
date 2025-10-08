@@ -174,16 +174,17 @@ export const hybridGetProductsByCustomerIdTool = createTool({
         
         console.log(`✅ [DEBUG] Formatted products:`, JSON.stringify(products, null, 2));
 
-        // Format the product data for display (similar to repair history formatting)
+        // Format the product data for display (one field per line, correct labels)
         let formattedProducts = "";
         if (products.length > 0) {
           formattedProducts = `**${customerId}の登録製品 (${products.length}件)**\n\n`;
-          products.forEach((product: any, idx: number) => {
-            formattedProducts += `製品ID: ${product.productId}\n`;
-            formattedProducts += `製品カテゴリ: ${product.productCategory}\n`;
-            formattedProducts += `型式: ${product.model}\n`;
-            formattedProducts += `シリアル番号: ${product.serialNumber}\n`;
-            formattedProducts += `保証状況: ${product.warrantyStatus}\n\n`;
+          products.forEach((product: any) => {
+            // Use bullet list formatting to match menu rendering in UI
+            formattedProducts += `- 製品ID: ${product.productId}\n`;
+            formattedProducts += `- 製品カテゴリ: ${product.productCategory}\n`;
+            formattedProducts += `- 型式: ${product.model}\n`;
+            formattedProducts += `- シリアル番号: ${product.serialNumber}\n`;
+            formattedProducts += `- 保証状況: ${product.warrantyStatus ?? "-"}\n\n`;
           });
         }
 

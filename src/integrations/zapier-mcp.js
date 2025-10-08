@@ -42,7 +42,7 @@ export class ZapierMcpClient {
                 servers: {
                     Zapier: { url: new URL(url) },
                 },
-                timeout: 120000, // Increased timeout to 120 seconds for Zapier calls
+                timeout: 30000, // Reduced timeout to 30 seconds for better UI responsiveness
             });
             const toolsets = await this.mcp.getToolsets();
             this.toolset = toolsets["Zapier"] || {};

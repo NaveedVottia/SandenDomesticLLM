@@ -92,7 +92,7 @@ export class ConversationTracer {
       // Continue without failing
     }
     const conversationId = uuidv4();
-    const traceId = existingTraceId ?? uuidv4();
+    let traceId = existingTraceId ?? uuidv4();
     const now = new Date();
 
     const ctx: ConversationCtx = {
@@ -112,22 +112,17 @@ export class ConversationTracer {
       }
     };
 
-    // Create the trace in Langfuse
+    // Create or ensure the trace in Langfuse
     try {
       const tracingInstance = langfuse.getTracingInstance();
       if (tracingInstance) {
-        await tracingInstance.trace({
-          name: 'conversation-session',
-          input: {
-            event: 'session_start',
-            conversationId,
-            sessionId,
-            traceId
-          },
-          output: { status: 'started' },
+        // Create a root trace with a fixed id so spans can attach
+        await (tracingInstance as any).trace({
+          id: traceId,
+          name: 'conversation',
+          userId: userId || `anon:${sessionId}`,
           metadata: ctx.metadata,
-          sessionId: sessionId,
-          userId: userId
+          tags: ['mastra','chat','ui']
         });
 
         console.log(`📊 Conversation trace started: ${traceId} for session ${sessionId}, user ${userId || 'anonymous'}`);

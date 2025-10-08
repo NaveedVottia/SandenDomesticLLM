@@ -49,20 +49,36 @@ const enhancedLookupCustomerFromDatabase = {
       const result = await orchestratorTools.lookupCustomerFromDatabase.execute(args);
       console.log("✅ [ENHANCED] lookupCustomerFromDatabase result:", JSON.stringify(result, null, 2));
 
+      // CRITICAL: Ensure result has the expected structure
+      if (!result || typeof result.found !== 'boolean') {
+        console.error("❌ [ENHANCED] Invalid tool result structure:", result);
+        return { success: false, customerData: null, found: false };
+      }
+
+      // DEBUG: Add explicit logging for found status
+      console.log("🔍 [ENHANCED] Result analysis:");
+      console.log("  - success:", result.success);
+      console.log("  - found:", result.found);
+      console.log("  - has customerData:", !!result.customerData);
+      if (result.customerData) {
+        console.log("  - customerId:", result.customerData.customerId);
+        console.log("  - storeName:", result.customerData.storeName);
+      }
+
       // If customer found, store in both session memory and shared memory
       if (result.found && result.customerData) {
-        const { sessionMemorySet } = await import("../../tools/sanden/memory-tools.js");
+        const { safeMemorySet, sessionMemorySet } = await import("../../tools/sanden/memory-tools.js");
         const customerData = result.customerData;
 
         // Store in shared memory for cross-agent access
-        sharedMemory.set("customerId", customerData.customerId);
-        sharedMemory.set("storeName", customerData.companyName || customerData.storeName);
-        sharedMemory.set("email", customerData.email);
-        sharedMemory.set("phone", customerData.phone);
-        sharedMemory.set("location", customerData.location);
-        sharedMemory.set("lastInteraction", new Date().toISOString());
-        sharedMemory.set("currentAgent", "customer-identification");
-        sharedMemory.set("sessionStart", new Date().toISOString());
+        safeMemorySet("customerId", customerData.customerId);
+        safeMemorySet("storeName", customerData.companyName || customerData.storeName);
+        safeMemorySet("email", customerData.email);
+        safeMemorySet("phone", customerData.phone);
+        safeMemorySet("location", customerData.location);
+        safeMemorySet("lastInteraction", new Date().toISOString());
+        safeMemorySet("currentAgent", "customer-identification");
+        safeMemorySet("sessionStart", new Date().toISOString());
 
         // Also store in session memory if sessionId provided
         if (args.sessionId) {
@@ -81,10 +97,23 @@ const enhancedLookupCustomerFromDatabase = {
         console.log(`💾 [SHARED] Stored customer ${customerData.customerId} in shared memory`);
       }
 
-      return result;
+      // CRITICAL: Return result with explicit structure for agent to understand
+      return {
+        success: result.success,
+        found: result.found,
+        customerData: result.customerData,
+        message: result.found ?
+          `Customer found: ${result.customerData?.storeName || 'Unknown store'}` :
+          `Customer not found for ID: ${args?.storeName || 'unknown'}`
+      };
     } catch (error) {
       console.error("❌ [ENHANCED] lookupCustomerFromDatabase failed:", error);
-      return { success: false, customerData: null, found: false };
+      return {
+        success: false,
+        found: false,
+        customerData: null,
+        message: `Error looking up customer: ${error instanceof Error ? error.message : String(error)}`
+      };
     }
   }
 };
@@ -184,10 +213,36 @@ Example, correct display:
 
 ## Tools
 
-1. **lookupCustomerFromDatabase** – Customer database search ("Customers" worksheet). Results are automatically saved to shared memory.
+1. **lookupCustomerFromDatabase** – Customer database search ("Customers" worksheet). Call with storeName and searchType parameters. Returns {success: boolean, found: boolean, customerData: object}. Results are automatically saved to shared memory.
 2. **directRepairHistory** – Retrieve repair history directly ("repairs" worksheet). No delegation.
 3. **delegateTo** – Delegate to another agent. Include customer context when delegating.
 4. **searchFAQDatabase** – FAQ search.
+
+## Tool Call Format
+
+**CRITICAL: Use correct parameters when calling tools.**
+
+- lookupCustomerFromDatabase(storeName="[value]", searchType="[customer_id|store_name|phone|email]")
+- For CUST IDs: lookupCustomerFromDatabase(storeName="CUST005", searchType="customer_id")
+- For company names: lookupCustomerFromDatabase(storeName="[company name]", searchType="store_name")
+
+## Tool Result Handling
+
+**CRITICAL: Always wait for tool results and check them explicitly before responding.**
+
+**TOOL EXECUTION PROTOCOL:**
+1. When calling a tool, ALWAYS wait for the complete result
+2. NEVER respond to user until tool execution is finished
+3. ALWAYS check the tool result structure explicitly
+
+**lookupCustomerFromDatabase Result Format:**
+- Returns: {success: boolean, found: boolean, customerData: object, message: string}
+- found: true → Customer exists, use the 'message' field which contains "Customer found: [storeName]"
+- found: false → Customer not found, use the 'message' field which contains the failure reason
+
+**MANDATORY RESPONSE PATTERNS:**
+- SUCCESS: Use the 'message' field directly: "Welcome back, [storeName]! How can I help with your repair needs today?"
+- FAILURE: Use the 'message' field directly: "I'm sorry, but I couldn't find customer ID [ID]. Please try another identification method."
 
 ## Retrieving and Saving Customer Information
 
@@ -214,12 +269,16 @@ Example, correct display:
 ## Emergency Handling
 
 1. If the input contains "CUST", interrupt other processing and prioritize customer ID lookup.
-2. Skip additional information collection regardless of whether the lookup succeeds.
+2. When customer lookup succeeds (found: true), acknowledge the successful identification and provide repair service options.
+3. When customer lookup fails (found: false), apologize and offer alternative identification methods.
+4. Skip additional information collection only when lookup succeeds.
 
 ## Immediate Routing Rules
 
 1. ID starting with "CUST"
-   Execute lookupCustomerFromDatabase immediately.
+   Execute lookupCustomerFromDatabase(storeName="[CUST ID]", searchType="customer_id").
+   - If found: true → "Welcome back, [storeName]! How can I help with your repair needs today?"
+   - If found: false → "I'm sorry, but I couldn't find customer ID [ID]. Please try another identification method."
 2. "修理履歴" (repair history), "製品情報" (product information), "アカウント" (account), "ログイン" (login)
    Guide to login instructions.
 3. "質問" (question), "どうすれば" (how to), "わからない" (don't know)

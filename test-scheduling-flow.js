@@ -2,6 +2,7 @@
 
 import { auroraDSQL } from './src/integrations/aurora-dsql.ts';
 import { sharedMemory } from './src/mastra/agents/sanden/customer-identification.ts';
+import { safeMemorySet } from './src/mastra/tools/sanden/memory-tools.ts';
 
 async function testSchedulingFlow() {
   console.log('🧪 Testing Scheduling Agent Flow\n');
@@ -19,11 +20,11 @@ async function testSchedulingFlow() {
     };
 
     // Store in shared memory (simulating customer identification)
-    sharedMemory.set("customerId", customerData.customerId);
-    sharedMemory.set("storeName", customerData.storeName);
-    sharedMemory.set("email", customerData.email);
-    sharedMemory.set("phone", customerData.phone);
-    sharedMemory.set("location", customerData.location);
+    safeMemorySet("customerId", customerData.customerId);
+    safeMemorySet("storeName", customerData.storeName);
+    safeMemorySet("email", customerData.email);
+    safeMemorySet("phone", customerData.phone);
+    safeMemorySet("location", customerData.location);
 
     console.log('✅ Customer data stored in shared memory:', customerData);
 
@@ -56,6 +57,11 @@ async function testSchedulingFlow() {
 
     const result = await confirmAndLogRepair.execute({
       context: {
+        customerId: customerData.customerId,
+        storeName: customerData.storeName,
+        email: customerData.email,
+        phone: customerData.phone,
+        location: customerData.location,
         appointment,
         issue: schedulingData.issue,
         contactName: schedulingData.contactName,

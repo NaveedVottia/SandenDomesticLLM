@@ -154,10 +154,14 @@ export class LangfuseIntegration {
     try {
       this.tryInitFromEnv();
       if (!this.enabled || !this.langfuseTracing) return;
+      // Do not record full prompt contents in traces
+      const safeInput: any = { promptName };
+      if (input && typeof input === 'object' && 'label' in input) {
+        safeInput.label = (input as any).label;
+      }
       await this.langfuseTracing.trace({
         name: promptName,
-        input,
-        output,
+        input: safeInput,
         metadata,
       });
       console.log(
@@ -238,14 +242,15 @@ export class LangfuseIntegration {
         return;
       }
       
-      // Use proper Langfuse tracing
-      await this.langfuseTracing.trace({
+      // Use a span attached to the root trace
+      await (this.langfuseTracing as any).span({
+        traceId,
         name: `tool:${toolName}`,
         input,
         output,
-        metadata: { traceId, ...metadata },
+        metadata,
       });
-      console.log(`[Langfuse] Tool execution logged: ${toolName}`);
+      console.log(`[Langfuse] Tool execution logged as span: ${toolName}`);
     } catch (error) {
       console.error(`[Langfuse] Error logging tool execution:`, error);
     }

@@ -34,7 +34,16 @@ export class CloudWatchMetricsPublisher {
   private clusterIdentifier: string;
 
   constructor(region: string, clusterIdentifier: string, namespace = 'AWS/RDS') {
-    this.client = new CloudWatchClient({ region });
+    // Explicitly use credentials from environment variables (server.env)
+    const credentials = {
+      accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+      secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+    };
+
+    this.client = new CloudWatchClient({
+      region,
+      credentials
+    });
     this.namespace = namespace;
     this.clusterIdentifier = clusterIdentifier;
   }

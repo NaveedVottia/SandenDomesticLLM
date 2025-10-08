@@ -86,70 +86,29 @@ export const delegateTo = createTool({
         { role: "user", content: message },
       ];
 
-      // Use text generation instead of streaming for tool execution
+      // Use streamVNext for V5 models
       const resolvedAgent = await agent;
-      let memoryConfig = {
-        thread: `delegate-${Date.now()}`,
-        resource: agentId,
-      };
+      const threadId = sessionId ? `${sessionId}-${agentId}` : undefined;
+      const stream = await resolvedAgent.streamVNext(messages, threadId ? {
+        format: 'aisdk',
+        memory: {
+          thread: threadId,
+          resource: agentId,
+        },
+      } : { format: 'aisdk' } as any);
 
-      // Try with memory, fallback without if Aurora DSQL encryption causes issues
-      let result;
-      try {
-        result = await resolvedAgent.generate(messages, { memory: memoryConfig });
-      } catch (memoryError) {
-        console.warn(`⚠️ [DELEGATE] Memory operation failed (possible Aurora DSQL encryption issue), retrying without memory:`, memoryError);
-        try {
-          result = await resolvedAgent.generate(messages);
-          console.log(`✅ [DELEGATE] Agent ${agentId} executed successfully without memory`);
-        } catch (noMemoryError) {
-          console.error(`❌ [DELEGATE] Agent ${agentId} failed even without memory:`, noMemoryError);
-          throw noMemoryError;
-        }
-      }
+      // Accumulate full text from stream
+      let fullResponse = "";
+      const ui = stream.toUIMessageStreamResponse();
+      const text = await ui.text();
+      fullResponse = text || "";
 
-      const fullResponse = result.text || "";
-
-      let extractedData = null;
+      let extractedData = null as any;
       if (agentId === "customer-identification") extractedData = extractDataFromResponse(fullResponse, "CUSTOMER");
       else if (agentId === "repair-agent") extractedData = extractDataFromResponse(fullResponse, "PRODUCT");
       else if (agentId === "repair-history-ticket") extractedData = extractDataFromResponse(fullResponse, "ISSUE");
       else if (agentId === "repair-scheduling") extractedData = extractDataFromResponse(fullResponse, "REPAIR");
 
-      // Automatically log customer data when extracted
-      if (extractedData && agentId === "customer-identification") {
-        try {
-          const instance = mastraInstance;
-          if (instance?.tools?.logCustomerData) {
-            await instance.tools.logCustomerData.execute({ customerData: extractedData, source: "customer-identification", sessionId });
-          }
-
-          // Also try to look up real customer data from database if store name is mentioned
-          if (extractedData.storeName || extractedData.name) {
-            try {
-              if (instance?.tools?.lookupCustomerFromDatabase) {
-                const lookupResult = await instance.tools.lookupCustomerFromDatabase.execute({
-                  storeName: extractedData.storeName || extractedData.name,
-                  searchType: "store_name",
-                  sessionId
-                });
-
-                if (lookupResult.found && lookupResult.customerData) {
-                  console.log("Found real customer data from database:", lookupResult.customerData);
-                  // Replace the fake data with real data
-                  extractedData = { ...extractedData, ...lookupResult.customerData };
-                }
-              }
-            } catch (error) {
-              console.error("Failed to lookup customer data from database:", error);
-            }
-          }
-        } catch (error) {
-          console.error("Failed to auto-log customer data:", error);
-        }
-      }
-
-      // Log tool execution within conversation trace if available
       if (conversationCtx) {
         const latencyMs = Date.now() - startTime;
         await conversationTracer.logToolExecution(
@@ -165,7 +124,6 @@ export const delegateTo = createTool({
 
       return { ok: true, agentId, response: sanitizeResponse(fullResponse), extractedData };
     } catch (error) {
-      // Log failed tool execution within conversation trace if available
       if (conversationCtx) {
         const latencyMs = Date.now() - startTime;
         await conversationTracer.logToolExecution(
@@ -178,8 +136,6 @@ export const delegateTo = createTool({
           { error: String(error) }
         );
       }
-
-      // Return the error as a response that the agent can handle
       return { ok: false, agentId, response: "I apologize, but I was unable to connect to the specialist. Please try again.", extractedData: null as any };
     }
   },

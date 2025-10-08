@@ -1,7 +1,7 @@
 import { createTool } from "@mastra/core/tools";
-import { langfuse } from "../../../integrations/langfuse";
+import { langfuse } from "../../../integrations/langfuse.js";
 import { z } from "zod";
-import { zapierMcp } from "../../../integrations/zapier-mcp";
+import { zapierMcp } from "../../../integrations/zapier-mcp.js";
 let mastraInstance;
 export function setMastraInstance(instance) {
     mastraInstance = instance;
@@ -68,18 +68,29 @@ export const delegateTo = createTool({
                 { role: "system", content: `Context: ${JSON.stringify(agentContext || {})}` },
                 { role: "user", content: message },
             ];
-            const stream = await agent.stream(messages);
             let fullResponse = "";
-            if (stream) {
-                for await (const chunk of stream.textStream) {
-                    // SANITIZE CHUNKS BEFORE WRITING TO UI
-                    let sanitizedChunk = chunk;
-                    if (typeof chunk === "string") {
-                        sanitizedChunk = sanitizeResponse(chunk);
-                        fullResponse += chunk; // Keep original for data extraction
+            try {
+                // Primary: stream for best UX
+                const stream = await agent.stream(messages);
+                if (stream) {
+                    for await (const chunk of stream.textStream) {
+                        let sanitizedChunk = chunk;
+                        if (typeof chunk === "string") {
+                            sanitizedChunk = sanitizeResponse(chunk);
+                            fullResponse += chunk; // Keep original for extraction
+                        }
+                        if (writer) writer.write(sanitizedChunk);
                     }
-                    if (writer)
-                        writer.write(sanitizedChunk);
+                }
+            } catch (streamErr) {
+                // Fallback: non-streaming generate to avoid provider/connection issues
+                try {
+                    const resolvedAgent = await agent;
+                    const result = await resolvedAgent.generate(messages);
+                    fullResponse = (result?.text || "");
+                    if (writer) writer.write(sanitizeResponse(fullResponse));
+                } catch (genErr) {
+                    throw genErr; // propagate to outer catch
                 }
             }
             let extractedData = null;
@@ -234,18 +245,35 @@ export const lookupCustomerFromDatabase = createTool({
     id: "lookupCustomerFromDatabase",
     description: "Look up real customer data from the database using store name or other identifiers",
     inputSchema: z.object({ storeName: z.string(), searchType: z.enum(["store_name", "customer_id", "phone", "email"]).optional() }),
-    outputSchema: z.object({ success: z.boolean(), customerData: z.record(z.any()).optional(), found: z.boolean() }),
+    outputSchema: z.object({
+      success: z.boolean(),
+      customerData: z.record(z.any()).optional(),
+      found: z.boolean(),
+      message: z.string().optional()
+    }),
     async execute(args) {
-        const { storeName, searchType = "store_name" } = getArgs(args);
+        const { storeName, searchType } = getArgs(args);
+
+        // Auto-detect search type based on input pattern
+        let actualSearchType = searchType;
+        if (!searchType) {
+            if (storeName && storeName.toUpperCase().startsWith('CUST')) {
+                actualSearchType = "customer_id";
+                console.log(`🔍 [AUTO-DETECT] Detected CUST ID pattern, using searchType: customer_id`);
+            } else {
+                actualSearchType = "store_name";
+                console.log(`🔍 [AUTO-DETECT] Using default searchType: store_name`);
+            }
+        }
         const traceId = await langfuse.startTrace("tool.lookupCustomerFromDatabase");
         try {
             // Map search type to database column
-            const lookupColumn = searchType === "store_name" ? "会社名" :
-                searchType === "customer_id" ? "顧客ID" :
-                    searchType === "phone" ? "電話番号" : "メールアドレス";
+            const lookupColumn = actualSearchType === "store_name" ? "会社名" :
+                actualSearchType === "customer_id" ? "顧客ID" :
+                    actualSearchType === "phone" ? "電話番号" : "メールアドレス";
             // Create smart search queries for store name matching
             let searchQueries = [storeName];
-            if (searchType === "store_name") {
+            if (actualSearchType === "store_name") {
                 // Add common variations and translations
                 if (storeName.toLowerCase().includes("welcia")) {
                     searchQueries.push("ウエルシア");
@@ -261,9 +289,9 @@ export const lookupCustomerFromDatabase = createTool({
             // Try each search query
             for (const query of searchQueries) {
                 try {
-                    console.log(`🔍 [DEBUG] Searching with query: "${query}"`);
+                    console.log(`🔍 [DEBUG] Searching with query: "${query}" using ${actualSearchType}`);
                     const result = await zapierMcp.callTool("google_sheets_lookup_spreadsheet_rows_advanced", {
-                        instructions: `Look up customer data by ${searchType} with query: ${query}`,
+                        instructions: `Look up customer data by ${actualSearchType} with query: ${query}`,
                         worksheet: "Customers",
                         lookup_key: lookupColumn,
                         lookup_value: query,
@@ -317,8 +345,13 @@ export const lookupCustomerFromDatabase = createTool({
                             found: true
                         };
                         console.log(`✅ [DEBUG] Customer data:`, JSON.stringify(customerData, null, 2));
-                        const res = { success: true, customerData, found: true };
-                        await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType, matchedQuery: query }, res);
+                        const res = {
+                          success: true,
+                          customerData,
+                          found: true,
+                          message: `Customer found: ${customerData.storeName}`
+                        };
+                        await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType: actualSearchType, matchedQuery: query }, res);
                         await langfuse.endTrace(traceId, { success: true });
                         return res;
                     }
@@ -330,15 +363,25 @@ export const lookupCustomerFromDatabase = createTool({
                     console.error(`Failed to search with query "${query}":`, error);
                 }
             }
-            const res = { success: true, customerData: null, found: false };
-            await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType, triedQueries: searchQueries }, res);
+            const res = {
+              success: true,
+              customerData: null,
+              found: false,
+              message: `Customer not found for: ${storeName}`
+            };
+            await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType: actualSearchType, triedQueries: searchQueries }, res);
             await langfuse.endTrace(traceId, { success: true });
             return res;
         }
         catch (error) {
             console.error("Failed to lookup customer data:", error);
-            const res = { success: false, customerData: null, found: false };
-            await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType }, res);
+            const res = {
+              success: false,
+              customerData: null,
+              found: false,
+              message: `Error looking up customer: ${error.message}`
+            };
+            await langfuse.logToolExecution(traceId, "lookupCustomerFromDatabase", { storeName, searchType: actualSearchType }, res);
             await langfuse.endTrace(traceId, { success: false });
             return res;
         }
